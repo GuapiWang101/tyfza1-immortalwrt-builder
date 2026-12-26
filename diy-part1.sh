@@ -253,6 +253,14 @@ else
 fi
 
 # ---------------------------------------------------------
+# Nikki (Transparent Proxy with Mihomo，纯净源码编译，不含任何订阅配置)
+# ---------------------------------------------------------
+if ! grep -q 'src-git nikki ' feeds.conf.default; then
+  echo "src-git nikki https://github.com/nikkinikki-org/OpenWrt-nikki.git;main" >> feeds.conf.default
+  echo "✅ 已追加 nikki feed (OpenWrt-nikki)"
+fi
+
+# ---------------------------------------------------------
 # 插件开关
 # ---------------------------------------------------------
 ADD_ZEROTIER_LUCI=true  # luci-app-zerotier（若上游 feeds 已用 immortalwrt/luci 则自动跳过防撞车）
