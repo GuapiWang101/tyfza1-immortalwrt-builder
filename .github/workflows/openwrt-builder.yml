@@ -759,6 +759,9 @@ jobs:
           p="$(command -v "$b" || true)"
           [ -n "$p" ] && ln -sf "$p" "$HOST_BIN/$b"
         done
+        # 先让 make 生成精确的 .prepared<hash> 戳记；否则 host-prepare 会清掉
+        # 我们伪造的 .built 戳记，退回到从源码编译 rustc+LLVM（再次撑爆磁盘）。
+        make -C /workdir/openwrt -j1 package/feeds/packages/rust/host-prepare
         touch /workdir/openwrt/build_dir/host/rustc-1.96.1-src/.configured \
               /workdir/openwrt/build_dir/host/rustc-1.96.1-src/.built \
               /workdir/openwrt/staging_dir/host/stamp/.rust_installed
