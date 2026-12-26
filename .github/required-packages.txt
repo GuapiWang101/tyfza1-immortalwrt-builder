@@ -151,3 +151,11 @@ luci-app-p910nd
 luci-i18n-p910nd-zh-cn
 p910nd
 kmod-usb-printer
+
+# ---------------------------------------------------------------
+# Nikki 透明代理（Mihomo 内核 + LuCI + 中文，纯净版不含订阅）
+# ---------------------------------------------------------------
+mihomo-meta
+nikki
+luci-app-nikki
+luci-i18n-nikki-zh-cn
