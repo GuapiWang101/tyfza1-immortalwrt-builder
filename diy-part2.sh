@@ -57,18 +57,76 @@ fi
 
 echo "=========================================="
 # 保留上游的 procd、资源限制及沙箱，防止 LuCI 直接启动时绕过挂载验证。
-src=feeds/packages/net/transmission/files/transmission.init
-dst=files/etc/init.d/transmission
-test "$(grep -c '^[[:space:]]*local config_dir$' "$src")" = 1
-test ! -e "$dst"
-for script in files/usr/libexec/ty-storage files/usr/sbin/ty-print files/etc/init.d/ty-* files/etc/uci-defaults/99-ty-usb files/etc/hotplug.d/{block/95-ty-storage,usbmisc/20-p910nd}; do
-  test -x "$script"
-  sh -n "$script"
-done
-sed '/^[[:space:]]*local config_dir$/i\
-    /usr/libexec/ty-storage guard "$cfg" || { logger -t transmission "未通过外置存储或访问检查，拒绝启动"; return 1; }
-' "$src" > "$dst"
-chmod 755 "$dst"
-sh -n "$dst"
+echo "开始检查 USB 扩展脚本与 Transmission 启动保护"
+python3 - <<'PY'
+import re
+import subprocess
+from pathlib import Path
+
+
+def fail(message):
+    raise SystemExit(f"::error::{message}")
+
+
+def check_script(path):
+    if path.is_symlink() or not path.is_file():
+        fail(f"缺少常规脚本或路径为符号链接：{path}")
+    path.chmod(0o755)
+    if subprocess.run(["sh", "-n", str(path)]).returncode:
+        fail(f"脚本语法检查失败：{path}")
+    print(f"已设置 0755 并验证语法：{path}", flush=True)
+
+
+# 只处理扩展版自有文件，不依赖检出时的权限和 Shell 通配符展开。
+for name in (
+    "usr/libexec/ty-storage",
+    "usr/sbin/ty-print",
+    "etc/init.d/ty-logs",
+    "etc/init.d/ty-printers",
+    "etc/uci-defaults/99-ty-usb",
+    "etc/hotplug.d/block/95-ty-storage",
+    "etc/hotplug.d/usbmisc/20-p910nd",
+):
+    check_script(Path("files") / name)
+
+src = Path("feeds/packages/net/transmission/files/transmission.init")
+dst = Path("files/etc/init.d/transmission")
+if not src.is_file():
+    fail(f"找不到 Transmission 启动模板：{src}")
+if dst.exists() or dst.is_symlink():
+    fail(f"已有启动脚本，拒绝覆盖：{dst}")
+
+# 只在 transmission() 内定位，避免匹配后面的挂载事件函数。
+lines = src.read_text().splitlines(keepends=True)
+
+
+def unique(pattern, start, end, label):
+    found = [i for i in range(start, end) if re.fullmatch(pattern, lines[i].strip())]
+    if len(found) != 1:
+        fail(f"{src} 中 {label} 匹配 {len(found)} 处，预期 1 处")
+    return found[0]
+
+
+begin = unique(r"transmission\s*\(\s*\)\s*\{", 0, len(lines), "transmission 函数")
+end = next((i for i in range(begin + 1, len(lines)) if lines[i].rstrip() == "}"), None)
+if end is None:
+    fail(f"无法确定 transmission 函数的结束位置：{src}")
+anchor = unique(r"local\s+config_dir", begin, end, "config_dir 声明")
+enabled = unique(r'config_get_bool\s+enabled\s+"\$cfg"\s+enabled\s+0', begin, end, "启用检查")
+mkdir = next((i for i in range(begin, end) if re.match(r"\s*mkdir\s", lines[i])), None)
+if mkdir is None or not enabled < anchor < mkdir:
+    fail(f"{src} 中启用检查、保护插入点和首次建目录的顺序异常")
+guard = '/usr/libexec/ty-storage guard "$cfg"'
+if any("ty-storage guard" in line for line in lines):
+    fail(f"启动模板已包含保护调用，拒绝重复插入：{src}")
+lines.insert(anchor, '\t' + guard + ' || { logger -t transmission "未通过外置存储或访问检查，拒绝启动"; return 1; }\n')
+with dst.open("x") as out:
+    out.writelines(lines)
+check_script(dst)
+written = dst.read_text()
+if written.count(guard) != 1 or written.splitlines()[anchor].strip() != lines[anchor].strip():
+    fail(f"未能验证写入的下载保护：{dst}")
+print(f"已验证 {dst}：保护位于第 {anchor + 1} 行，首次创建目录位于第 {mkdir + 2} 行")
+PY
 echo "diy-part2.sh 完成"
 echo "=========================================="
