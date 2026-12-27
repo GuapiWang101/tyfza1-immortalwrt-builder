@@ -1,0 +1,36 @@
+#!/bin/sh
+# 10-mount 已处理本次块设备事件。只操作指定挂载点的服务。
+(
+	case "${ACTION:-}" in add|remove) ;; *) exit 0;; esac
+	case "${DEVNAME:-}" in sd*) ;; *) exit 0;; esac
+	[ -d /var/lock ] || exit 0
+	exec 8>/var/lock/ty-disks.lock || exit 1
+	flock -x 8 || exit 1
+	ready() { /usr/libexec/ty-storage ready "$1"; }
+	if ready logs; then
+		/etc/init.d/ty-logs running || /etc/init.d/ty-logs start || logger -t ty-usb '日志服务启动失败'
+	else
+		/etc/init.d/ty-logs stop
+	fi
+	if [ "$(uci -q get ksmbd.ty_share.path)" = /tmp/run/ty-usb/data/Shared ]; then
+		if ready data; then
+			/etc/init.d/ksmbd running || /etc/init.d/ksmbd start || logger -t ty-usb '共享启动失败'
+		else
+			/etc/init.d/ksmbd stop
+		fi
+	fi
+	case "$(uci -q get 'transmission.@transmission[0].enabled')" in
+	1|true|on|yes)
+		case "$(uci -q get 'transmission.@transmission[0].download_dir')" in
+			/tmp/run/ty-usb/data/Downloads) role=data;;
+			/tmp/run/ty-usb/logs/Downloads) role=logs;;
+			*) /etc/init.d/transmission stop; exit 0;;
+		esac
+		if ready "$role"; then
+			/etc/init.d/transmission running || /etc/init.d/transmission start || logger -t ty-usb '下载启动失败'
+		else
+			/etc/init.d/transmission stop
+		fi
+		;;
+	esac
+)

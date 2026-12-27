@@ -1,0 +1,17 @@
+#!/bin/sh /etc/rc.common
+START=97
+STOP=08
+USE_PROCD=1
+
+start_service() {
+	local folder=/tmp/run/ty-usb/logs/.ty-log
+	/usr/libexec/ty-storage ready logs || return 0
+	[ ! -L "$folder" ] && [ ! -L "$folder/system.log" ] && [ ! -L "$folder/system.log.old" ] || {
+		logger -t ty-logs '拒绝将日志写入符号链接'
+		return 1
+	}
+	mkdir -p "$folder" || return 1
+	procd_open_instance
+	procd_set_param command /sbin/logread -f -F "$folder/system.log" -S 4096 -p /var/run/ty-logread.pid
+	procd_close_instance
+}

@@ -1,0 +1,165 @@
+#!/bin/sh
+# 将队列固定到设备序列号。没有序列号时固定 USB 物理端口。
+set -eu
+slots='0 1 2'
+sys=/sys/class/usbmisc
+usb=/dev/usb
+slot_ok() { case "$1" in 0|1|2) return 0;; *) return 1;; esac; }
+identity() {
+	local node parent vid pid serial key
+	case "$1" in lp[0-9]|lp[0-9][0-9]) ;; *) return 1;; esac
+	[ -c "$usb/$1" ] || return 1
+	node=$(readlink -f "$sys/$1/device") || return 1
+	[ -d "$node" ] || return 1
+	parent=${node%/*}
+	vid=$(cat "$parent/idVendor") || return 1
+	pid=$(cat "$parent/idProduct") || return 1
+	serial=''
+	if [ -r "$parent/serial" ]; then serial=$(cat "$parent/serial") || return 1; fi
+	key=$(printf '%s:%s:%s' "$vid" "$pid" "${serial:-$parent}" | sha256sum) || return 1
+	printf '%s\n' "${key%% *}"
+}
+resolve() {
+	local entry key found=''
+	for entry in "$sys"/lp*; do
+		[ -e "$entry" ] || continue
+		key=$(identity "${entry##*/}") || continue
+		[ "$key" = "$1" ] || continue
+		[ -z "$found" ] || { logger -t ty-print '发现重复打印机身份，队列已暂停'; return 1; }
+		found="$usb/${entry##*/}"
+	done
+	[ -n "$found" ] || return 1
+	printf '%s\n' "$found"
+}
+refresh() {
+	local i key dev link
+	for i in $slots; do
+		link="/dev/ty-printer$i"
+		if ! key=$(uci -q get "p910nd.ty$i.identity") || ! dev=$(resolve "$key"); then
+			if [ -L "$link" ]; then rm "$link"; fi
+			continue
+		fi
+		chgrp lp "$dev"
+		chmod 660 "$dev"
+		if [ ! -L "$link" ] || [ "$(readlink "$link")" != "$dev" ]; then
+			ln -sf "$dev" "$link"
+		fi
+	done
+	/etc/init.d/p910nd start 9>&-
+}
+ipp() {
+	local i="$1" mode="$2" formats subtype urf xml
+	formats=application/pdf
+	subtype=''
+	urf=''
+	if [ "$mode" = air ]; then
+		case "$3" in ''|*[!A-Za-z0-9,-]*) echo '需要设备支持的 URF 能力列表' >&2; return 1;; esac
+		[ "${#3}" -le 180 ] || return 1
+		formats=application/pdf,image/urf
+		subtype='<subtype>_universal._sub._ipp._tcp</subtype>'
+		urf="<txt-record>URF=$3</txt-record>"
+	fi
+	mkdir -p /var/run/cups /var/spool/cups/tmp /var/cache/cups /etc/avahi/services
+	cupsd -t
+	/etc/init.d/cupsd enable
+	if ! pidof cupsd >/dev/null; then
+		/etc/init.d/cupsd start 9>&-
+	fi
+	lpadmin -h /var/run/cups/cups.sock -p "USB$i" -E -v "socket://127.0.0.1:910$i" -m raw -o printer-is-shared=true
+	xml="/etc/avahi/services/ty-ipp$i.service"
+	cat > "$xml.new" <<XML
+<?xml version="1.0" standalone="no"?>
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<service-group>
+  <name replace-wildcards="yes">%h USB$i</name>
+  <service>
+    <type>_ipp._tcp</type>
+    $subtype
+    <port>631</port>
+    <txt-record>txtvers=1</txt-record>
+    <txt-record>qtotal=1</txt-record>
+    <txt-record>rp=printers/USB$i</txt-record>
+    <txt-record>ty=USB$i</txt-record>
+    <txt-record>pdl=$formats</txt-record>
+    $urf
+  </service>
+</service-group>
+XML
+	mv "$xml.new" "$xml"
+	/etc/init.d/avahi-daemon restart 9>&-
+}
+drop_ipp() {
+	local xml="/etc/avahi/services/ty-ipp$1.service"
+	[ -f "$xml" ] || return 0
+	lpadmin -h /var/run/cups/cups.sock -x "USB$1"
+	rm "$xml"
+	/etc/init.d/avahi-daemon restart 9>&-
+}
+bind_printer() {
+	local i="$1" device="$2" mode="$3" key other j
+	slot_ok "$i" || return 2
+	case "$mode" in
+		raw|pdf) ;;
+		air) case "$4" in ''|*[!A-Za-z0-9,-]*) return 2;; esac
+		     [ "${#4}" -le 180 ] || return 2;;
+		*) return 2;;
+	esac
+	if uci -q show p910nd | grep -Eq "^p910nd\.[^.]+\.port='$i'$"; then
+		for section in $(uci -q show p910nd | sed -n "s/^p910nd\.\([^.]*\)\.port='$i'$/\1/p"); do
+			[ "$section" != "ty$i" ] || continue
+			case "$(uci -q get "p910nd.$section.enabled")" in
+				1|on|yes|true) echo '端口已被其他打印队列占用' >&2; return 1;;
+			esac
+		done
+	fi
+	key=$(identity "$device") || { echo '请指定在线设备，例如 lp0' >&2; return 1; }
+	[ "$(resolve "$key")" = "$usb/$device" ] || return 1
+	for j in $slots; do
+		other=$(uci -q get "p910nd.ty$j.identity") || continue
+		if [ "$i" != "$j" ] && [ "$key" = "$other" ]; then
+			echo '该设备已分配到其他队列' >&2; return 1
+		fi
+		if [ "$i" = "$j" ] && [ "$key" != "$other" ]; then
+			echo '请先解除该队列的旧绑定' >&2; return 1
+		fi
+	done
+	if [ "$mode" = raw ]; then drop_ipp "$i"; fi
+	uci set "p910nd.ty$i=p910nd"
+	uci set "p910nd.ty$i.identity=$key"
+	uci set "p910nd.ty$i.device=/dev/ty-printer$i"
+	uci set "p910nd.ty$i.port=$i"
+	uci set "p910nd.ty$i.bidirectional=1"
+	uci set "p910nd.ty$i.enabled=1"
+	uci set "p910nd.ty$i.runas_root=0"
+	uci set "p910nd.ty$i.mdns=0"
+	uci commit p910nd
+	refresh
+	if [ "$mode" != raw ]; then ipp "$i" "$mode" "$4"; fi
+}
+main() {
+	mkdir -p /var/lock
+	exec 9>/var/lock/ty-print.lock
+	flock -x 9
+	case "${1:-}" in
+		list)
+			for entry in "$sys"/lp*; do
+				[ -e "$entry" ] || continue
+				node=$(readlink -f "$entry/device")
+				printf '%s ' "${entry##*/}"
+				if [ -r "${node%/*}/product" ]; then
+					tr -cd '[:print:]' < "${node%/*}/product"
+				fi
+				printf '\n'
+			done;;
+		refresh) refresh;;
+		bind) bind_printer "$2" "$3" "$4" "${5:-}";;
+		unbind)
+			slot_ok "$2" || exit 2
+			drop_ipp "$2"
+			uci delete "p910nd.ty$2"
+			uci commit p910nd
+			refresh;;
+		*) echo 'ty-print list | bind 0..2 lpN raw|pdf|air [URF] | unbind 0..2' >&2; exit 2;;
+	esac
+}
+main "$@"

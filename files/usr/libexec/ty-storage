@@ -1,0 +1,138 @@
+#!/bin/sh
+# 仅允许指定 UUID 对应的可写 USB 分区。挂载点位于内存盘，绝不回落到 overlay。
+set -eu
+base=/tmp/run/ty-usb
+is_block() { [ -b "$1" ]; }
+mounts() { cat /proc/mounts; }
+valid_role() { case "$1" in data|logs) return 0;; *) return 1;; esac; }
+valid_uuid() {
+	case "$1" in ''|*[!0-9a-fA-F-]*|-*) return 1;; esac
+	[ "${#1}" -ge 4 ] && [ "${#1}" -le 64 ]
+}
+volume() {
+	local dest uuid dev info
+	valid_role "$1" || return 1
+	dest=$base/$1
+	[ ! -L "$dest" ] && [ ! -L "$base" ] || return 1
+	[ "$(uci -q get "fstab.ty_$1.target")" = "$dest" ] || return 1
+	[ "$(uci -q get "fstab.ty_$1.enabled")" = 1 ] || return 1
+	uuid=$(uci -q get "fstab.ty_$1.uuid") || return 1
+	valid_uuid "$uuid" || return 1
+	dev=$(mounts | awk -v d="$dest" '$2==d && $1 ~ /^\/dev\/sd[a-z]+[0-9]*$/ && $4 ~ /^rw(,|$)/ {print $1}') || return 1
+	is_block "$dev" || return 1
+	info=$(block info "$dev") || return 1
+	[ "$(printf '%s\n' "$info" | sed -n 's/.* UUID="\([^"]*\)".*/\1/p')" = "$uuid" ] || return 1
+}
+bind_disk() {
+	local role="$1" uuid="$2" dev options gid uid
+	valid_role "$role" && valid_uuid "$uuid" || return 1
+	dev=$(block info | awk -v u="$uuid" 'index($0, " UUID=\"" u "\"") && $1 ~ /^\/dev\/sd[a-z]+[0-9]*:$/ {sub(/:$/, "", $1);print $1}')
+	is_block "$dev" || { echo '找不到唯一的 USB 文件系统' >&2; return 1; }
+	if awk -v d="$dev" -v t="$base/$role" '$1==d || $2==t {seen=1} END{exit !seen}' /proc/mounts; then
+		echo '分区或目标已挂载，请检查现有配置' >&2; return 1
+	fi
+	if uci -q show fstab | grep -Fq ".uuid='$uuid'"; then
+		echo 'UUID 已有挂载配置，拒绝重复绑定' >&2; return 1
+	fi
+	if uci -q get "fstab.ty_$role" >/dev/null; then
+		echo '角色已配置，换盘前请在挂载点页面核对并解除旧绑定' >&2; return 1
+	fi
+	options=rw,nodev,nosuid,noexec
+	case "$(block info "$dev")" in
+		*' TYPE="ext4"'*) ;;
+		*' TYPE="ntfs"'*|*' TYPE="ntfs3"'*|*' TYPE="exfat"'*|*' TYPE="vfat"'*)
+			gid=$(id -g usbshare)
+			uid=$(id -u transmission)
+			options="$options,uid=$uid,gid=$gid,dmask=0007,fmask=0117" ;;
+		*) echo '仅支持 ext4、NTFS、exFAT 和 FAT' >&2; return 1;;
+	esac
+	[ ! -L "$base" ] && [ ! -L "$base/$role" ] || return 1
+	mkdir -p "$base/$role"
+	[ -f /etc/config/fstab ] || touch /etc/config/fstab
+	uci set "fstab.ty_$role=mount"
+	uci set "fstab.ty_$role.uuid=$uuid"
+	uci set "fstab.ty_$role.target=$base/$role"
+	uci set "fstab.ty_$role.enabled=1"
+	uci set "fstab.ty_$role.options=$options"
+	uci commit fstab
+	block mount
+	volume "$role" || { echo '挂载后 UUID 或写权限校验未通过' >&2; return 1; }
+	/etc/init.d/ty-logs restart
+}
+bt_path() {
+	case "$1" in
+		"$base/data/Downloads") volume data;;
+		"$base/logs/Downloads") volume logs;;
+		*) return 1;;
+	esac
+}
+guard() {
+	local cfg path disk
+	case "$1" in ''|*[!a-zA-Z0-9_]*) return 1;; esac
+	cfg="transmission.$1"
+	path=$(uci -q get "$cfg.download_dir")
+	bt_path "$path" || return 1
+	disk=${path%/*}
+	[ "$(uci -q get "$cfg.config_dir")" = "$disk/.ty-bt" ]
+	[ "$(uci -q get "$cfg.incomplete_dir")" = "$disk/.ty-incomplete" ]
+	[ "$(uci -q get "$cfg.user")" = transmission ]
+	[ "$(uci -q get "$cfg.group")" = transmission ]
+	[ "$(uci -q get "$cfg.config_overwrite")" = 1 ]
+	case "$(uci -q get "$cfg.watch_dir_enabled")" in false|0|"") ;; *) return 1;; esac
+	case "$(uci -q get "$cfg.rpc_authentication_required")" in true|1) ;; *) return 1;; esac
+	[ "$(uci -q get "$cfg.rpc_port")" = 9091 ]
+	case "$(uci -q get "$cfg.port_forwarding_enabled")" in false|0) ;; *) return 1;; esac
+	[ -n "$(uci -q get "$cfg.rpc_username")" ]
+	uci -q get "$cfg.rpc_password" | grep -q .
+	for entry in "$path" "$disk/.ty-bt" "$disk/.ty-incomplete" "$disk/.ty-bt/settings.json"; do
+		[ ! -L "$entry" ] || return 1
+	done
+	if [ -e "$disk/.ty-bt/settings.json" ]; then
+		[ -f "$disk/.ty-bt/settings.json" ] || return 1
+	fi
+}
+bt_target() {
+	valid_role "$1" && volume "$1" || return 1
+	local cfg='transmission.@transmission[0]' root="$base/$1"
+	/etc/init.d/transmission stop
+	uci set "$cfg.enabled=0"
+	uci set "$cfg.config_dir=$root/.ty-bt"
+	uci set "$cfg.download_dir=$root/Downloads"
+	uci set "$cfg.incomplete_dir=$root/.ty-incomplete"
+	uci commit transmission
+	echo '已选定下载盘，请在 LuCI 设置 RPC 用户和独立密码后启用下载。'
+}
+share() {
+	local path="$base/data/Shared"
+	volume data && [ ! -L "$path" ] && [ ! -L "$base/data/Downloads" ] || return 1
+	if [ ! -d "$path" ]; then
+		mkdir "$path"
+		case "$(awk -v d="$base/data" '$2==d{print $3}' /proc/mounts)" in
+			ext4) chown usbshare:usbshare "$path"; chmod 0770 "$path";;
+		esac
+	fi
+	uci set ksmbd.ty_share=share
+	uci set ksmbd.ty_share.name=Shared
+	uci set ksmbd.ty_share.path="$path"
+	uci set ksmbd.ty_share.users=usbshare
+	uci set ksmbd.ty_share.guest_ok=no
+	uci set ksmbd.ty_share.read_only=no
+	uci set ksmbd.ty_share.browseable=yes
+	uci set ksmbd.ty_downloads=share
+	uci set ksmbd.ty_downloads.name=Downloads
+	uci set ksmbd.ty_downloads.path="$base/data/Downloads"
+	uci set ksmbd.ty_downloads.users=usbshare
+	uci set ksmbd.ty_downloads.guest_ok=no
+	uci set ksmbd.ty_downloads.read_only=yes
+	uci set ksmbd.ty_downloads.browseable=yes
+	uci commit ksmbd
+	/etc/init.d/ksmbd restart
+}
+case "${1:-}" in
+	disk) bind_disk "$2" "$3";;
+	ready) volume "$2";;
+	guard) guard "$2";;
+	bt) bt_target "$2";;
+	share) share;;
+	*) echo 'ty-storage disk data|logs UUID / bt data|logs / share / ready data|logs' >&2; exit 2;;
+esac

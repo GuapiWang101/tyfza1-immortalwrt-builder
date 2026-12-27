@@ -1,0 +1,6 @@
+#!/bin/sh
+# 不接受设备提供的命令和配置，只更新已显式绑定的队列。
+case "$ACTION:$DEVNAME" in
+	add:usb/lp[0-9]*|remove:usb/lp[0-9]*)
+		/usr/sbin/ty-print refresh || logger -t ty-print '打印机热插拔处理失败';;
+esac

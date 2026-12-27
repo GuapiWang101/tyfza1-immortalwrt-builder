@@ -7,7 +7,7 @@
 #   1) 时区 Asia/Shanghai (CST-8)
 #   2) 校验 files/www/iptv.m3u8 是否被带入（只校验，不生成）
 #
-# 本仓库原则：**除下面这两项，其余全部保持 ponwrt 上游默认**。
+#   3) 在创建任何下载目录前校验挂载、下载账户和访问范围。
 #   - 不改默认 LAN 地址（上游 192.168.1.1）
 #   - 不改主机名（上游 OpenWrt）
 #   - 不改主题（ponwrt 用 ImmortalWrt 的 luci feeds，默认已是 argon）
@@ -56,5 +56,19 @@ else
 fi
 
 echo "=========================================="
+# 保留上游的 procd、资源限制及沙箱，防止 LuCI 直接启动时绕过挂载验证。
+src=feeds/packages/net/transmission/files/transmission.init
+dst=files/etc/init.d/transmission
+test "$(grep -c '^[[:space:]]*local config_dir$' "$src")" = 1
+test ! -e "$dst"
+for script in files/usr/libexec/ty-storage files/usr/sbin/ty-print files/etc/init.d/ty-* files/etc/uci-defaults/99-ty-usb files/etc/hotplug.d/{block/95-ty-storage,usbmisc/20-p910nd}; do
+  test -x "$script"
+  sh -n "$script"
+done
+sed '/^[[:space:]]*local config_dir$/i\
+    /usr/libexec/ty-storage guard "$cfg" || { logger -t transmission "未通过外置存储或访问检查，拒绝启动"; return 1; }
+' "$src" > "$dst"
+chmod 755 "$dst"
+sh -n "$dst"
 echo "diy-part2.sh 完成"
 echo "=========================================="

@@ -1,0 +1,36 @@
+#!/bin/sh
+# 首次安装才写入保守的下载参数，不接管已配置的用户目录。
+(
+	set -e
+	. /lib/functions.sh
+	if ! user_exists usbshare; then
+		gid=$(group_add_next usbshare)
+		user_add usbshare '' "$gid" 'USB share' /var/empty /bin/false
+	fi
+	t='transmission.@transmission[0]'
+	if [ "$(uci -q get "$t.config_dir")" = /tmp/transmission ]; then
+		uci set "$t.enabled=0"
+		uci set "$t.config_dir=/tmp/run/ty-usb/data/.ty-bt"
+		uci set "$t.download_dir=/tmp/run/ty-usb/data/Downloads"
+		uci set "$t.incomplete_dir=/tmp/run/ty-usb/data/.ty-incomplete"
+		uci set "$t.incomplete_dir_enabled=true"
+		uci set "$t.rpc_authentication_required=true"
+		uci set "$t.rpc_whitelist_enabled=false"
+		uci set "$t.port_forwarding_enabled=false"
+		uci set "$t.peer_limit_global=48"
+		uci set "$t.peer_limit_per_torrent=20"
+		uci set "$t.download_queue_size=2"
+		uci set "$t.seed_queue_enabled=true"
+		uci set "$t.seed_queue_size=2"
+		uci set "$t.cache_size_mb=4"
+		uci set "$t.speed_limit_down_enabled=true"
+		uci set "$t.speed_limit_down=4096"
+		uci set "$t.speed_limit_up_enabled=true"
+		uci set "$t.speed_limit_up=256"
+		uci commit transmission
+	fi
+	# 没有配置 IPP 队列时不常驻打印调度程序。
+	if ! grep -q "^<.*Printer " /etc/cups/printers.conf 2>/dev/null; then
+		/etc/init.d/cupsd disable
+	fi
+)
