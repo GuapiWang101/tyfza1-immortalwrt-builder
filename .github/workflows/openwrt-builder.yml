@@ -260,7 +260,23 @@ jobs:
           done < configs/release.config
         fi
 
-        [ -e files ] && mv files openwrt/files
+        # 上游可能已有 files/www。只合并内容，保留上游独有文件，避免 files/files 嵌套。
+        if [ ! -d files ] || [ -L files ] || [ -L openwrt/files ]; then
+          echo "::error::固件覆盖目录缺失或指向符号链接"
+          exit 1
+        fi
+        mkdir -p openwrt/files
+        rsync -aI files/ openwrt/files/
+        if [ -e openwrt/files/files ] || [ -L openwrt/files/files ]; then
+          echo "::error::检测到 openwrt/files/files 嵌套目录"
+          exit 1
+        fi
+        for path in usr/libexec/ty-storage usr/sbin/ty-print; do
+          if [ -L "openwrt/files/$path" ] || ! cmp -s "files/$path" "openwrt/files/$path"; then
+            echo "::error::固件覆盖文件缺失或内容不符：$path"
+            exit 1
+          fi
+        done
         chmod +x "$DIY_P2_SH"
         cd openwrt
         "$GITHUB_WORKSPACE/$DIY_P2_SH"

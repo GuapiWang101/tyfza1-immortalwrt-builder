@@ -37,7 +37,7 @@ fi
 
 # ---------------------------------------------------------
 # 2. 校验 IPTV 列表已随 files/ 带入
-#    workflow 在上一步已执行 `mv files openwrt/files`，OpenWrt 构建系统会把
+#    workflow 已将自定义文件合并到上游的 files/ 目录，OpenWrt 构建系统会把
 #    files/ 的内容原样覆盖进 rootfs。这里只做存在性与内容校验，出问题早报错。
 #    → 最终固件里的路径：/www/iptv.m3u8
 #    → 访问地址：http://192.168.1.1/iptv.m3u8
