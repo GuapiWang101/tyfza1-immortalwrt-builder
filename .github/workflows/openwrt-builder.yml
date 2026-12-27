@@ -131,6 +131,7 @@ permissions:
   actions: write    # 删除旧 workflow run
 jobs:
   build:
+    if: github.event.repository.private == true
     # ponwrt 走 ImmortalWrt 主线（内核 6.18），用 24.04 而非模板默认的 22.04：
     # 22.04 的 gcc-11 / python3.10 编 6.18 内核与新版 host 工具时会踩坑
     runs-on: ubuntu-24.04
@@ -562,16 +563,26 @@ jobs:
           /workdir/openwrt/staging_dir/toolchain-*
           /workdir/openwrt/build_dir/toolchain-*
           /workdir/openwrt/build_dir/host
-        key: toolchain-v3-${{ steps.tc.outputs.fingerprint }}
-        # 兜底顺序 v2 → v1：
-        #   v2 = 内容齐（含 build_dir/host），但戳记只推到「现在」→ 命中后仍会重编
-        #   v1 = 只有 staging_dir，连 build_dir/host 都没有
-        # v3 与 v2 的内容完全一样，唯一区别是编译前会把戳记推到未来，
-        # 所以「前缀命中 v2」这一次不会重编，编完直接存成 v3；
-        # 之后三个分支都精确命中 v3，不再有任何前缀命中。
-        restore-keys: |
-          toolchain-v2-${{ steps.tc.outputs.fingerprint }}
-          toolchain-${{ steps.tc.outputs.fingerprint }}
+        # v4 仅保存 prepare 成功且 GCC 可执行的缓存，隔离旧的残缺缓存。
+        key: toolchain-v4-${{ steps.tc.outputs.fingerprint }}
+
+    - name: 核实工具链缓存完整性
+      id: check_tc
+      working-directory: /workdir/openwrt
+      env:
+        CACHE_HIT: ${{ steps.tc_cache.outputs.cache-hit }}
+      run: |
+        set -euo pipefail
+        gcc=(staging_dir/toolchain-*/bin/aarch64-*-gcc)
+        if [[ "$CACHE_HIT" == true && -x "${gcc[0]}" ]] &&
+           compgen -G 'staging_dir/host/stamp/.tools_compile_*' >/dev/null &&
+           compgen -G 'staging_dir/toolchain-*/stamp/.gcc_final_installed' >/dev/null; then
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+          echo "已找到工具链和完成标记，后续由 make 校验依赖" >> "$GITHUB_STEP_SUMMARY"
+        else
+          echo "ready=false" >> "$GITHUB_OUTPUT"
+          echo "未复用完整工具链，执行正常构建" >> "$GITHUB_STEP_SUMMARY"
+        fi
 
     - name: 修正缓存恢复出来的时间戳
       # 源码是本次刚 clone 的（mtime = 现在），而缓存里的戳记 mtime 是几天前。
@@ -601,9 +612,7 @@ jobs:
       #   否则 .prepared 可能比 .gcc_final_installed 晚几微秒 → 又触发重编。
       #   make 只在 prereq **严格更新** 时才重编，时间完全相同是安全的。
       #
-      # 用 cache-matched-key 而不是 cache-hit：restore-keys 前缀命中时
-      # cache-hit 是 'false'，但确实恢复了东西，也需要 touch。
-      if: env.REUSE_TOOLCHAIN == 'true' && steps.tc_cache.outputs.cache-matched-key != ''
+      if: steps.check_tc.outputs.ready == 'true'
       run: |
         cd /workdir/openwrt
         DIRS="staging_dir/host build_dir/host"
@@ -643,46 +652,6 @@ jobs:
         echo "✅ tools 戳记: $(ls staging_dir/host/stamp/.tools_compile_* 2>/dev/null | wc -l) 个"
         echo "✅ host 编译戳记: $(find build_dir/host -name '.built' 2>/dev/null | wc -l) 个"
         echo "✅ 工具链完成戳: $(ls staging_dir/toolchain-*/stamp/.gcc_final_installed 2>/dev/null | wc -l) 个"
-
-    - name: 工具链复用结果
-      run: |
-        KEY="toolchain-v3-${{ steps.tc.outputs.fingerprint }}"
-        MATCHED="${{ steps.tc_cache.outputs.cache-matched-key }}"
-        HIT="${{ steps.tc_cache.outputs.cache-hit }}"
-        TOOLS_STAMP=$(ls /workdir/openwrt/staging_dir/host/stamp/.tools_compile_* 2>/dev/null | wc -l)
-
-        if [ "$REUSE_TOOLCHAIN" != "true" ]; then
-          echo "::notice::已选择「不复用工具链」，本次将从头编译工具链（会慢 20~40 分钟）"
-          STATE="不复用（手动关闭）"
-        elif [ -z "$MATCHED" ]; then
-          echo "::warning::工具链缓存未命中，本次会顺带把工具链一起编了（多花 20~40 分钟）"
-          echo "::notice::下次想省这段时间：先去跑 Toolchain Builder，它会单独把 $KEY 编好存起来"
-          STATE="未命中，本次随固件一起编译"
-        elif [ "$HIT" = "true" ]; then
-          echo "::notice::工具链缓存精确命中（$KEY），tools 和工具链都跳过"
-          STATE="精确命中，tools + 工具链均跳过"
-        else
-          # restore-keys 兜底到旧版缓存：工具链在，但 tools 的 build_dir 可能缺
-          echo "::notice::工具链缓存前缀命中（$MATCHED），非当前版本"
-          STATE="前缀命中 \`$MATCHED\`"
-        fi
-
-        if [ "$TOOLS_STAMP" -gt 0 ]; then
-          echo "✅ tools 完成戳 $TOOLS_STAMP 个 → tools 阶段会被跳过"
-        else
-          echo "::warning::没有 tools 完成戳，本次会重编全部 tools（约 20 分钟）"
-        fi
-        ls /workdir/openwrt/staging_dir/toolchain-*/stamp/.gcc_final_installed 2>/dev/null \
-          && echo "✅ 工具链完成戳已恢复" \
-          || echo "::warning::没找到 .gcc_final_installed，工具链可能会重编"
-
-        {
-          echo "### 工具链"
-          echo ""
-          echo "- 指纹：\`${{ steps.tc.outputs.fingerprint }}\`"
-          echo "- 状态：$STATE"
-          echo "- tools 完成戳：${TOOLS_STAMP} 个"
-        } >> "$GITHUB_STEP_SUMMARY"
 
     - name: 计算下载缓存 key
       id: dlkey
@@ -732,6 +701,48 @@ jobs:
         restore-keys: |
           dl-
 
+    - name: 验证 ARM64 musl 并让 rust/host 使用预装工具链
+      working-directory: /workdir/openwrt
+      run: |
+        set -euo pipefail
+        target=aarch64-unknown-linux-musl
+        rustup target list --installed | grep -Fx "$target"
+        rustc=$(rustup which rustc)
+        cargo=$(rustup which cargo)
+        rustdoc=$(rustup which rustdoc)
+        "$cargo" --version
+        "$rustdoc" --version
+        printf 'fn main() {}\n' | "$rustc" --target "$target" --emit=obj - -o "$RUNNER_TEMP/arm64.o"
+        LC_ALL=C readelf -h "$RUNNER_TEMP/arm64.o" | grep -E 'Machine:.*AArch64'
+
+        # 让 OpenWrt 自行管理准备、构建和安装标记。保留 FTTR 对 rust/host 的依赖。
+        python3 - "$rustc" "$cargo" "$rustdoc" <<'PY'
+        import re
+        import sys
+        from pathlib import Path
+
+        recipe = Path("feeds/packages/lang/rust/Makefile")
+        source = recipe.read_text()
+        start = "define Host/Compile\n"
+        end = "$(eval $(call HostBuild))"
+        if source.count(start) != 1 or source.count(end) != 1:
+            raise SystemExit("Rust 构建规则已变化，停止编译")
+        before, original = source.split(start)
+        body, after = original.split(end)
+        if "/x.py" not in body or "define Host/Install" not in body:
+            raise SystemExit("无法确认 Rust 源码构建规则")
+        for path in sys.argv[1:]:
+            if not re.fullmatch(r"/[A-Za-z0-9_./+-]+", path) or not Path(path).is_file():
+                raise SystemExit("无效的 Rust 工具路径")
+        rustc, cargo, rustdoc = sys.argv[1:]
+        rules = f"""Host/Prepare = {cargo} --version
+        Host/Configure = test "$(RUSTC_TARGET_ARCH)" = aarch64-unknown-linux-musl
+        Host/Compile = printf 'fn main() {{}}' | {rustc} --target $(RUSTC_TARGET_ARCH) -C target-feature=-crt-static -C linker=$(TARGET_CC_NOCACHE) - -o $(HOST_BUILD_DIR)/probe
+        Host/Install = mkdir -p $(STAGING_DIR)/host/bin && ln -sf {rustc} {cargo} {rustdoc} $(STAGING_DIR)/host/bin/
+        """
+        recipe.write_text(before + rules + end + after)
+        PY
+
     - name: Download package
       id: package
       run: |
@@ -747,26 +758,34 @@ jobs:
         #   → 这一步把它删残 → sing-box 1.14.3 编译失败。
         find dl -maxdepth 1 -type f -size -1024c -printf '%s\t%p\n' -exec rm -f {} + || true
 
-    - name: 复用宿主 rustup 跳过 rust/host 源码编译
+    - name: 构建并验证交叉工具链
+      id: prepare_tc
+      working-directory: /workdir/openwrt
       run: |
-        set -e
-        # build-env 已安装 rustup + aarch64-unknown-linux-musl target；
-        # 直接复用宿主 rustc/cargo，避免 OpenWrt 从源码编译 rustc+LLVM（约 2h40m、撑爆 72G 磁盘）
-        HOST_BIN="/workdir/openwrt/staging_dir/host/bin"
-        mkdir -p "$HOST_BIN" /workdir/openwrt/staging_dir/host/stamp \
-                 /workdir/openwrt/build_dir/host/rustc-1.96.1-src
-        for b in rustc cargo rustdoc rustfmt; do
-          p="$(command -v "$b" || true)"
-          [ -n "$p" ] && ln -sf "$p" "$HOST_BIN/$b"
-        done
-        # 先让 make 生成精确的 .prepared<hash> 戳记；否则 host-prepare 会清掉
-        # 我们伪造的 .built 戳记，退回到从源码编译 rustc+LLVM（再次撑爆磁盘）。
-        make -C /workdir/openwrt/package/feeds/packages/rust TOPDIR=/workdir/openwrt -j1 host-prepare
-        touch /workdir/openwrt/build_dir/host/rustc-1.96.1-src/.configured \
-              /workdir/openwrt/build_dir/host/rustc-1.96.1-src/.built \
-              /workdir/openwrt/staging_dir/host/stamp/.rust_installed
-        "$HOST_BIN/rustc" --version
-        df -hT /workdir | tail -1
+        set -euo pipefail
+        make -j"$(nproc)" prepare
+        compgen -G 'staging_dir/host/stamp/.tools_compile_*' >/dev/null
+        compgen -G 'staging_dir/toolchain-*/stamp/.gcc_final_installed' >/dev/null
+        gcc=(staging_dir/toolchain-*/bin/aarch64-*-gcc)
+        "${gcc[0]}" -dumpmachine | grep -E '^aarch64-.*linux-musl'
+        df -hT /workdir
+
+    - name: Save toolchain cache
+      # 只保存验证过的工具链。旧版缓存可能来自尚未编完工具链的失败作业。
+      if: >-
+        success() && env.REUSE_TOOLCHAIN == 'true'
+        && steps.prepare_tc.outcome == 'success'
+        && steps.tc.outputs.fingerprint != ''
+        && steps.tc_cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v5
+      with:
+        # 与 restore 的 path / key 必须逐项一致（含 build_dir/host）
+        path: |
+          /workdir/openwrt/staging_dir/host
+          /workdir/openwrt/staging_dir/toolchain-*
+          /workdir/openwrt/build_dir/toolchain-*
+          /workdir/openwrt/build_dir/host
+        key: toolchain-v4-${{ steps.tc.outputs.fingerprint }}
 
     - name: Compile the firmware
       id: compile
@@ -786,36 +805,6 @@ jobs:
         [ -n "${DN}" ] || DN="${PROFILE}"
         echo "DEVICE_NAME=_${DN}" >> "$GITHUB_ENV"
         echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> "$GITHUB_ENV"
-
-    - name: Save toolchain cache
-      # 保存条件 = 「key 没有精确存在」（cache-hit != 'true'）。
-      #
-      # ★ 这一条同时覆盖了「前缀命中也要回写」，这正是 v3 迁移能落地的关键：
-      #   restore-keys 兜底到 v2/v1 时 cache-hit 是 'false' —— 虽然恢复了东西，
-      #   但那是旧版内容（戳记只推到「现在」，命中后仍会重编）。
-      #   本次编完必须存一份 v3，之后三个分支才能精确命中。
-      #   反过来说，v3 已精确存在时再存毫无意义（同 key 不可覆盖），
-      #   真要强制重建就升 v4，或者用 Toolchain Builder 的 force_rebuild。
-      #
-      # ⚠ 必须再要求「指纹非空」。
-      #   前面的「强制目标平台与机型」一旦失败，后面的「计算工具链指纹」就是
-      #   skipped，steps.tc.outputs.fingerprint 取不到值 → 展开成空串，
-      #   而这里用的是 always()，于是会存出一个 key 为 `toolchain-` 的空缓存
-      #   （实测 12880 字节、只有目录骨架），把分支的缓存命名空间污染掉。
-      if: >-
-        always() && env.REUSE_TOOLCHAIN == 'true'
-        && steps.tc.outcome == 'success'
-        && steps.tc.outputs.fingerprint != ''
-        && steps.tc_cache.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v5
-      with:
-        # 与 restore 的 path / key 必须逐项一致（含 build_dir/host）
-        path: |
-          /workdir/openwrt/staging_dir/host
-          /workdir/openwrt/staging_dir/toolchain-*
-          /workdir/openwrt/build_dir/toolchain-*
-          /workdir/openwrt/build_dir/host
-        key: toolchain-v3-${{ steps.tc.outputs.fingerprint }}
 
     - name: Check space usage
       if: (!cancelled())
