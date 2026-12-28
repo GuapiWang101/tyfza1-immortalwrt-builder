@@ -1,0 +1,45 @@
+@import url('/tokens.css');
+*{box-sizing:border-box}
+body{margin:0;background:var(--canvas);color:var(--ink);font:16px/1.5 system-ui,"PingFang SC","Microsoft YaHei",sans-serif}
+header{background:var(--surface);border-bottom:1px solid var(--line)}
+header div,main{max-width:600px;margin:auto;padding:0 var(--pad)}
+header div,.intro,.settings,fieldset label{display:flex;align-items:center;gap:12px}
+header div{min-height:60px;font-weight:700;letter-spacing:.03em}
+header span{font-weight:500;font-size:14px;letter-spacing:0;color:var(--muted)}
+svg{width:25px;height:25px;stroke:var(--blue);fill:none;stroke-width:1.8;stroke-linejoin:round;stroke-linecap:round}
+main{padding-top:clamp(16px,4vh,42px);padding-bottom:max(28px,env(safe-area-inset-bottom))}
+.intro{justify-content:space-between}
+h1{font-size:clamp(24px,5vw,30px);letter-spacing:-.02em;margin:0}
+p,footer,small{margin:0;color:var(--muted);font-size:14px}
+button,input,select{font:inherit;color:inherit;accent-color:var(--blue)}
+button,select{min-height:46px;border:1px solid var(--line);background:var(--surface);border-radius:var(--radius);cursor:pointer}
+#reload{border:0;color:var(--blue);font-size:15px;padding:0 8px;background:none}
+button:active:not(:disabled){filter:brightness(.84)}
+button:disabled{cursor:default}
+form{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:var(--pad);margin:18px 0}
+fieldset{border:0;padding:0;min-width:0;margin:0}
+legend{font-weight:650;padding:0 0 10px}
+fieldset label{border:1px solid var(--line);padding:12px;border-radius:var(--radius);margin-bottom:10px;cursor:pointer}
+fieldset label:has(:checked){border-color:var(--blue);background:var(--tint)}
+fieldset label:has(:disabled){color:var(--muted);cursor:default}
+input[type=radio]{margin:0;width:19px;height:19px;flex-shrink:0}
+small{margin-left:auto;font-size:13px;white-space:nowrap}
+b,strong{font-size:15px;font-weight:600}
+.file{position:relative;display:grid;place-items:center;text-align:center;gap:6px;padding:20px 6px;background:var(--canvas);border:1px dashed var(--muted);border-radius:var(--radius);margin-top:12px}
+.file input{position:absolute;inset:0;opacity:0;width:100%;height:100%;cursor:pointer}
+.file strong{word-break:break-all;min-width:0;max-width:100%;color:var(--blue)}
+.file small{margin:auto;white-space:normal}
+.settings{padding:16px 0}
+.settings label{margin-left:auto}
+select{width:72px;text-align:center;font-variant-numeric:tabular-nums}
+#print{width:100%;background:var(--blue);color:var(--onblue);font-weight:650;border:none;min-height:50px}
+#print:disabled{color:var(--muted);background:var(--line)}
+#result{text-align:center;margin-top:12px;overflow-wrap:anywhere}
+#error,.error,#warn{color:var(--error)}
+.success{color:var(--success)}
+footer{text-align:center}
+:focus-visible,.file:focus-within{outline:3px solid var(--blue);outline-offset:3px}
+@media(max-width:380px){:root{--pad:12px}fieldset label{gap:7px;padding:10px 7px}small{font-size:12px}b{font-size:14px}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+@media(prefers-reduced-transparency:reduce){form,header{background:var(--surface)}}
+@media(forced-colors:active){button,#print,fieldset label:has(:checked){border:2px solid ButtonText}}

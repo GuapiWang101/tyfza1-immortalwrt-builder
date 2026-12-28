@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>局域网打印 · TYFZA1</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='1' y='5' width='22' height='16' rx='4' fill='%23184ec6'/%3E%3Cpath d='M7 2h10v7H7zm0 11h10v10H7z' fill='white'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+<script defer src="/page.js"></script>
+</head>
+<body>
+<header><div><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9V3h12v6M6 17H3V9h18v8h-3M6 14h12v7H6zM17 11h1"/></svg>TYFZA1 <span>局域网打印</span></div></header>
+<main>
+<div class="intro"><h1>打印文件</h1><button id="reload" type="button">刷新队列</button></div>
+<p id="connection" role="status">正在获取打印队列…</p>
+<form>
+<fieldset id="devices"><legend>打印机</legend>
+<label><input type="radio" name="queue" value="brother" disabled><b>兄弟 DCP-7040</b><small>黑白</small></label>
+<label><input type="radio" name="queue" value="epson" disabled><b>爱普生 L1218</b><small>彩色 · 试验</small></label>
+</fieldset>
+<p id="warn" hidden>使用 ESC/P-R 兼容配置。首次使用请先试印一页。</p>
+<div class="file"><input id="file" type="file" accept="application/pdf,image/png,image/jpeg,.pdf,.jpg,.jpeg,.png" aria-label="选择 PDF 或图片"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V3m-5 5 5-5 5 5M4 14v6h16v-6"/></svg><strong id="name">选择 PDF 或图片</strong><small id="size">PDF、JPEG 或 PNG，最大 16 MiB</small></div>
+<div class="settings"><b>A4 · 单面</b><label for="copies">份数</label><select id="copies"><option>1</option><option>2</option><option>3</option></select></div>
+<button type="submit" id="print" disabled>提交打印</button>
+<p id="result" role="status" tabindex="-1">提交前请确认目标打印机已装纸。</p>
+</form>
+<footer>仅限可信局域网使用。文档经本地打印服务处理。</footer>
+</main></body></html>

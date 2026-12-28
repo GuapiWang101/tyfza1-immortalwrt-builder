@@ -89,6 +89,8 @@ def check_script(path):
 for name in (
     "usr/libexec/ty-storage",
     "usr/sbin/ty-print",
+    "usr/sbin/ty-mobile",
+    "etc/init.d/ty-mobile",
     "etc/init.d/ty-logs",
     "etc/init.d/ty-printers",
     "etc/uci-defaults/99-ty-usb",
@@ -192,6 +194,8 @@ static = Path("files/usr/share/ty-smb.service")
 static.parent.mkdir(parents=True, exist_ok=True)
 advert.rename(static)
 advert.symlink_to("/var/run/ty-smb.service")
+for model in ("brother", "epson"):
+    (advert.parent / f"ty-{model}.service").symlink_to(f"/var/run/ty-{model}.service")
 PY
 echo "diy-part2.sh 完成"
 echo "=========================================="

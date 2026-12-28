@@ -12,7 +12,8 @@ def require(condition, message):
 
 
 def verify_root(read, listing):
-    scripts = ("usr/libexec/ty-storage", "usr/sbin/ty-print", "etc/init.d/ty-printers",
+    scripts = ("usr/sbin/ty-mobile", "etc/init.d/ty-mobile",
+               "usr/libexec/ty-storage", "usr/sbin/ty-print", "etc/init.d/ty-printers",
                "etc/init.d/ty-logs", "etc/init.d/ksmbd", "etc/init.d/transmission",
                "etc/init.d/wsdd2", "etc/uci-defaults/99-ty-usb",
                "etc/hotplug.d/block/95-ty-storage", "etc/hotplug.d/usbmisc/20-p910nd")
@@ -32,6 +33,14 @@ def verify_root(read, listing):
     require(b"ty-storage ready data" in read("etc/init.d/ksmbd"), "共享缺少挂载校验")
     require(b"br-lan" in read("etc/init.d/wsdd2"), "发现服务缺少接口限制")
     require(b"Asia/Shanghai" in read("bin/config_generate"), "时区未生效")
+    expected = (Path(__file__).resolve().parents[1] / "files/etc/ty-mobile.sha256").read_bytes()
+    require(re.fullmatch(rb"[0-9a-f]{64}", expected.strip()) and
+            read("etc/ty-mobile.sha256") == expected, "手机打印包校验标识不匹配")
+    for name in ("brother", "epson"):
+        service = read(f"usr/share/ty-mobile/{name}.service")
+        require(b"_universal._sub._ipp._tcp" in service and b"image/urf" in service
+                and b"image/pwg-raster" in service, f"{name} 打印广播不完整")
+    require(b"8631, 8632" in read("etc/nftables.d/35-ty-usb.nft"), "打印端口缺少局域网保护")
     tr = read("etc/init.d/transmission")
     guard = b'ty-storage guard "$cfg"'
     require(tr.count(guard) == 1 and tr.find(guard) < tr.find(b"mkdir -p") and
@@ -40,7 +49,7 @@ def verify_root(read, listing):
     require(not re.search(r"squashfs-root/etc/nikki/(subscriptions|profiles)/.", listing),
             "镜像包含预置订阅或配置文件")
     pkgs = set(re.findall(rb"(?m)^P:([^\n]+)", read("lib/apk/db/installed")))
-    needed = b"""kmod-usb-storage kmod-usb-storage-uas block-mount kmod-fs-ntfs3 kmod-fs-ext4
+    needed = b"""kmod-loop losetup kmod-usb-storage kmod-usb-storage-uas block-mount kmod-fs-ntfs3 kmod-fs-ext4
         kmod-fs-exfat kmod-fs-vfat p910nd luci-app-p910nd printer-support kmod-usb-printer
         cups cups-client cups-filters avahi-nodbus-daemon ksmbd-server luci-app-ksmbd
         transmission-daemon transmission-web-control luci-app-transmission nikki mihomo-meta

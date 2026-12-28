@@ -72,7 +72,7 @@ uci() {
 }
 mock_service() { echo "$1 $2"; }
 """ + code)
-        for service in ('ty-logs', 'ksmbd', 'wsdd2', 'transmission'):
+        for service in ('ty-mobile', 'ty-logs', 'ksmbd', 'wsdd2', 'transmission'):
             self.assertIn(service + ' stop', out)
         self.assertNotIn(' start', out)
 

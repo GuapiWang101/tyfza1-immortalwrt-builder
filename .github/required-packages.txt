@@ -189,3 +189,7 @@ cups-client
 cups-filters
 avahi-nodbus-daemon
 printer-support
+
+# 外置只读移动打印包
+kmod-loop
+losetup

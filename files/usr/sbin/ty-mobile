@@ -1,0 +1,161 @@
+#!/bin/sh
+# 手机服务使用固定型号和槽位，仅在完整校验外置包后启动。
+set -eu
+usage() {
+	echo 'ty-mobile enable data|logs 爱普生槽位 兄弟槽位（不用的槽位填 -） | disable | status' >&2
+	exit 2
+}
+slot() { case "$1" in 0|1|2|-) return 0;; *) return 1;; esac; }
+settings() {
+	case "$1" in data|logs) ;; *) usage;; esac
+	slot "$2" && slot "$3" && [ "$2" != "$3" ] || usage
+}
+detect() {
+	local n dev node pattern
+	case "$1" in
+		epson) pattern='L121[08]([^0-9]|$)';;
+		brother) pattern='DCP[- ]?7040([^0-9]|$)';;
+		*) return 1;;
+	esac
+	n=$(uci -q get "ty_mobile.main.$1") || return 1
+	slot "$n" && [ "$n" != - ] || return 1
+	[ "$(uci -q get "p910nd.ty$n.enabled")" = 1 ] || return 1
+	[ "$(uci -q get "p910nd.ty$n.port")" = "$n" ] || return 1
+	[ "$(uci -q get "p910nd.ty$n.device")" = "/dev/ty-printer$n" ] || return 1
+	[ ! -f "/etc/avahi/services/ty-ipp$n.service" ] || return 1
+	dev=$(readlink -f "/dev/ty-printer$n") || return 1
+	[ -c "$dev" ] || return 1
+	node=$(readlink -f "/sys/class/usbmisc/${dev##*/}/device") || return 1
+	grep -Eiq "$pattern" "${node%/*}/product" || return 1
+	printf '%s\n' "$n"
+}
+disk_check() {
+	/usr/libexec/ty-storage ready "$1" || { echo '请先绑定可写的打印盘' >&2; return 1; }
+	disk=/tmp/run/ty-usb/$1
+	awk -v d="$disk" '$2==d && $3=="ext4"{ok=1} END{exit !ok}' /proc/mounts ||
+		{ echo '打印盘须为 ext4' >&2; return 1; }
+	image="$disk/ty-mobile.sqfs"
+	[ -f "$image" ] && [ ! -L "$image" ] || { echo '打印盘根目录缺少 ty-mobile.sqfs' >&2; return 1; }
+	ls -nd "$image" | awk '$3==0 && substr($1,6,1)!="w" && substr($1,9,1)!="w"{ok=1} END{exit !ok}' ||
+		{ echo '打印包须属于 root，且不可由其他账户写入' >&2; return 1; }
+	[ "$(df -Pk "$disk" | awk 'END{print $4}')" -ge 524288 ] || { echo '打印盘可用空间不足 512 MiB' >&2; return 1; }
+}
+notify_avahi() {
+	/etc/init.d/avahi-daemon reload || logger -t ty-mobile '局域网广播更新失败'
+}
+cleanup() {
+	trap - EXIT TERM INT
+	set +e
+	for q in epson brother; do
+		if [ -L "/var/run/ty-$q.service" ]; then
+			rm "/var/run/ty-$q.service" || logger -t ty-mobile '撤销发现记录失败'
+		fi
+	done
+	notify_avahi
+	if [ -n "$child" ] && kill -0 "$child" 2>/dev/null; then
+		kill -TERM "$child" || logger -t ty-mobile '进程已退出'
+		wait "$child" || logger -t ty-mobile '服务异常终止'
+	fi
+	if [ -n "$spool" ] && mountpoint -q "$root/jobs" && mountpoint -q "$root"; then
+		# 仅清理本次创建的独立目录，保留外置盘上其他内容。
+		chroot "$root" /usr/bin/python3 -IB - <<'CLEAN' || logger -t ty-mobile '临时作业清理未完成'
+import os, shutil
+from pathlib import Path
+os.setgroups([])
+os.setgid(7)
+os.setuid(7)
+for item in Path('/jobs').iterdir():
+    if item.is_symlink() or item.is_file():
+        item.unlink()
+    elif item.is_dir():
+        shutil.rmtree(item)
+CLEAN
+	fi
+	for p in tmp jobs dev/zero dev/urandom dev/random dev/null dev .; do
+		if mountpoint -q "$root/$p"; then
+			/usr/bin/umount -l "$root/$p" || logger -t ty-mobile "卸载失败 $p"
+		fi
+	done
+	if [ -n "$loopdev" ]; then
+		losetup -d "$loopdev" || logger -t ty-mobile '释放只读回环设备失败'
+	fi
+	if [ -n "$spool" ] && [ -d "$spool" ]; then
+		rmdir "$spool" || logger -t ty-mobile '保留未清空的作业目录'
+	fi
+	rmdir "$root" || logger -t ty-mobile '挂载点仍占用'
+}
+run() {
+	local role="$1" addr="$2" e="$3" b="$4" i dev digest
+	settings "$role" "$e" "$b"
+	printf '%s\n' "$addr" | awk -F. 'NF!=4 {exit 1} {for(i=1;i<=4;i++) if ($i !~ /^[0-9]+$/ || $i>255) exit 1}' || usage
+	umask 077
+	exec 8>/var/lock/ty-mobile.lock
+	flock -w 12 8 || { echo '上一个实例尚未退出' >&2; return 1; }
+	disk_check "$role"
+	root=$(mktemp -d /tmp/run/ty-root.XXXXXX)
+	child='' loopdev='' spool=''
+	trap cleanup EXIT
+	trap 'exit 0' TERM INT
+	loopdev=$(losetup --find --show --read-only "$image")
+	digest=$(sha256sum "$loopdev")
+	[ "${digest%% *}" = "$(cat /etc/ty-mobile.sha256)" ] || { echo '打印包与固件校验值不匹配' >&2; return 1; }
+	mount -t squashfs -o ro,nodev,nosuid "$loopdev" "$root"
+	mount -t tmpfs -o size=1m,nosuid,noexec tmpfs "$root/dev"
+	for dev in null random urandom zero; do
+		touch "$root/dev/$dev"
+		/usr/bin/mount -o bind "/dev/$dev" "$root/dev/$dev"
+	done
+	/usr/libexec/ty-storage ready "$role"
+	spool=$(mktemp -d "$disk/.ty-print.XXXXXX")
+	mkdir "$spool/tmp"
+	chown 7:7 "$spool" "$spool/tmp"
+	/usr/bin/mount -o bind "$spool" "$root/jobs"
+	/usr/bin/mount -o bind "$spool/tmp" "$root/tmp"
+	set --
+	if [ "$e" != - ]; then set -- "$@" "epson=$e"; fi
+	if [ "$b" != - ]; then set -- "$@" "brother=$b"; fi
+	chroot "$root" /usr/bin/python3 -IB /opt/print/main.py "$addr" "$@" 8>&- &
+	child=$!
+	i=0
+	until curl --noproxy '*' -fs --max-time 2 "http://$addr:8632/api/health" >/dev/null; do
+		kill -0 "$child" && [ "$i" -lt 18 ] || { echo '手机打印服务未就绪' >&2; return 1; }
+		i=$((i + 1))
+		sleep 1
+	done
+	for pair in "$@"; do
+		q=${pair%=*}
+		ln -sf "/usr/share/ty-mobile/$q.service" "/var/run/ty-$q.service"
+	done
+	notify_avahi
+	logger -t ty-mobile '手机打印服务已就绪'
+	wait "$child"
+	child=''
+}
+case "${1:-}" in
+	detect) [ "$#" -eq 2 ] || usage; detect "$2";;
+	run) [ "$#" -eq 5 ] || usage; run "$2" "$3" "$4" "$5";;
+	enable)
+		[ "$#" -eq 4 ] || usage
+		settings "$2" "$3" "$4"
+		disk_check "$2"
+		digest=$(sha256sum "$image")
+		[ "${digest%% *}" = "$(cat /etc/ty-mobile.sha256)" ] || { echo '打印包校验未通过' >&2; exit 1; }
+		uci set "ty_mobile.main.disk=$2"
+		uci set "ty_mobile.main.epson=$3"
+		uci set "ty_mobile.main.brother=$4"
+		uci set ty_mobile.main.enabled=1
+		uci commit ty_mobile
+		/etc/init.d/ty-mobile restart
+		echo '已保存。仅为识别到的已绑定设备启动，请用 ty-mobile status 查看状态。';;
+	disable)
+		uci set ty_mobile.main.enabled=0
+		uci commit ty_mobile
+		/etc/init.d/ty-mobile stop;;
+	status)
+		set +u
+		. /lib/functions/network.sh
+		network_get_ipaddr addr lan
+		curl --noproxy '*' -fsS --max-time 4 "http://$addr:8632/api/health"
+		echo "  http://$addr:8632/";;
+	*) usage;;
+esac

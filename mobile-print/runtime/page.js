@@ -1,0 +1,76 @@
+'use strict';
+const byId = id => document.getElementById(id);
+const choices = [...document.querySelectorAll('input[name=queue]')];
+const file = byId('file'), send = byId('print'), refresh = byId('reload');
+const selected = () => choices.find(r => r.checked && !r.disabled);
+let busy = false, valid = false;
+function announce(id, msg, cls = '') {
+  byId(id).textContent = msg;
+  byId(id).className = cls;
+}
+function update() {
+  byId('warn').hidden = selected()?.value !== 'epson';
+  send.disabled = busy || !valid || !selected();
+}
+async function queues() {
+  refresh.disabled = true;
+  choices.forEach(r => { r.disabled = true; });
+  update();
+  announce('connection', '正在获取打印队列…');
+  try {
+    const response = await fetch('/api/health', {cache:'no-store'});
+    if (!response.ok) throw Error('offline');
+    const {queues} = await response.json();
+    choices.forEach(r => { r.disabled = !queues.includes(r.value); });
+    const ready = choices.filter(r => !r.disabled);
+    if (!ready.length) throw Error('offline');
+    if (!selected()) ready[0].checked = true;
+    announce('connection', ready.length + ' 个队列可接收任务', 'success');
+  } catch {
+    announce('connection', '未连接到打印服务，请检查设备后刷新。', 'error');
+  } finally {
+    refresh.disabled = false;
+    update();
+  }
+}
+file.onchange = () => {
+  const f = file.files[0];
+  valid = !!f && f.size > 0 && f.size <= 16 * 1024 * 1024 && ['application/pdf','image/jpeg','image/png'].includes(f.type);
+  byId('name').textContent = f?.name || '选择 PDF 或图片';
+  byId('size').textContent = f ? (f.size / 1048576).toFixed(2) + ' MiB · 点击更换' : 'PDF、JPEG 或 PNG，最大 16 MiB';
+  if (f && !valid) announce('result', '请使用非空的 PDF、JPEG 或 PNG，最大 16 MiB。', 'error');
+  else announce('result','提交前请确认目标打印机已装纸。');
+  update();
+};
+choices.forEach(r => { r.onchange = update; });
+refresh.onclick = queues;
+document.querySelector('form').onsubmit = async e => {
+  e.preventDefault();
+  if (send.disabled || busy) return;
+  const model = selected().value, f = file.files[0], copies = byId('copies');
+  busy = true;
+  [refresh,file,copies,byId('devices')].forEach(c => { c.disabled = true; });
+  announce('result','正在提交，请勿重复操作…');
+  update();
+  try {
+    const r = await fetch('/api/print/' + model + '/' + copies.value, {
+      method:'POST',headers:{'X-Print-Request':'local','Content-Type':f.type},body:f
+    });
+    if (r.status === 202) {
+      const {job} = await r.json();
+      file.value = '';
+      file.onchange();
+      announce('result','已进入队列 ' + job + '，请在打印机确认出纸。','success');
+    } else {
+      const errors = {403:'请用路由器局域网 IP 打开本页。',413:'文件超过 16 MiB。',415:'文件格式不支持。',507:'外置盘可用空间不足。'};
+      announce('result',errors[r.status] || '服务未确认提交，请先检查队列，避免重复打印。','error');
+    }
+  } catch {
+    announce('result','连接中断，任务结果未知。请先检查打印机再决定是否重试。','error');
+  } finally {
+    busy = false;
+    [refresh,file,copies,byId('devices')].forEach(c => { c.disabled = false; });
+    update();
+  }
+};
+queues();
