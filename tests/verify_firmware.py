@@ -1,0 +1,72 @@
+"""发布前只读检查 TYFZA1 2.5G FPGA 成品，禁止把未通过检查的镜像发布到 Release。"""
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+
+
+def require(condition, message):
+    if not condition:
+        raise SystemExit("::error::" + message)
+
+
+def verify_root(read, listing):
+    scripts = ("usr/libexec/ty-storage", "usr/sbin/ty-print", "etc/init.d/ty-printers",
+               "etc/init.d/ty-logs", "etc/init.d/ksmbd", "etc/init.d/transmission",
+               "etc/init.d/wsdd2", "etc/uci-defaults/99-ty-usb",
+               "etc/hotplug.d/block/95-ty-storage", "etc/hotplug.d/usbmisc/20-p910nd")
+    for path in scripts:
+        require(re.search(r"(?m)^-..x.*squashfs-root/" + re.escape(path) + "$", listing),
+                f"脚本缺失或不可执行 {path}")
+        subprocess.run(["sh", "-n"], input=read(path), check=True)
+    require("squashfs-root/files/files/" not in listing and "squashfs-root/files/usr/" not in listing,
+            "覆盖目录嵌套")
+    require(not re.search(rb"(?im)^<(Default)?Printer\s", read("etc/cups/printers.conf")),
+            "检测到预置打印队列")
+    require(b"DefaultShared No" in read("etc/cups/cupsd.conf") and
+            b"ErrorLog syslog" in read("etc/cups/cups-files.conf"), "CUPS 默认策略不符")
+    require(b"allow-interfaces=br-lan" in read("etc/avahi/avahi-daemon.conf"), "发现范围不符")
+    require(b"driver_only" in read("usr/sbin/ty-print"), "缺少打印机能力保护")
+    require(b"procd_set_param respawn" in read("etc/init.d/ty-logs"), "缺少日志恢复")
+    require(b"ty-storage ready data" in read("etc/init.d/ksmbd"), "共享缺少挂载校验")
+    require(b"br-lan" in read("etc/init.d/wsdd2"), "发现服务缺少接口限制")
+    require(b"Asia/Shanghai" in read("bin/config_generate"), "时区未生效")
+    tr = read("etc/init.d/transmission")
+    guard = b'ty-storage guard "$cfg"'
+    require(tr.count(guard) == 1 and tr.find(guard) < tr.find(b"mkdir -p") and
+            b"reload_service()" not in tr and b'procd_set_param file "$config_file"' in tr,
+            "Transmission 启动或重载校验失败")
+    require(not re.search(r"squashfs-root/etc/nikki/(subscriptions|profiles)/.", listing),
+            "镜像包含预置订阅或配置文件")
+    pkgs = set(re.findall(rb"(?m)^P:([^\n]+)", read("lib/apk/db/installed")))
+    needed = b"""kmod-usb-storage kmod-usb-storage-uas block-mount kmod-fs-ntfs3 kmod-fs-ext4
+        kmod-fs-exfat kmod-fs-vfat p910nd luci-app-p910nd printer-support kmod-usb-printer
+        cups cups-client cups-filters avahi-nodbus-daemon ksmbd-server luci-app-ksmbd
+        transmission-daemon transmission-web-control luci-app-transmission nikki mihomo-meta
+        luci-app-nikki openwrt-fttr luci-app-fttr kmod-tyfza1-cane-fpga kmod-rtl9617c-wfo""".split()
+    require(not set(needed) - pkgs, f"缺包 {sorted(set(needed) - pkgs)}")
+    print("镜像检查通过，已验证扩展服务、机型专用包和打印默认值")
+
+
+def main():
+    images = list(Path(sys.argv[1]).glob("*/*/*-tianyi_tyfza1_2p5g-squashfs-sysupgrade.itb"))
+    require(len(images) == 1, "预期唯一的天邑 2.5G FPGA 升级镜像")
+    image = images[0]
+    data = image.read_bytes()
+    require(data.startswith(bytes.fromhex("d00dfeed")) and b'tianyi,tyfza1-2p5g' in data[-4096:],
+            "固件机型或 FIT 头不符")
+    offsets = [m.start() for m in re.finditer(b"hsqs", data)
+               if m.start() + 96 <= len(data) and
+               struct.unpack_from("<HH", data, m.start() + 28) == (4, 0) and
+               96 < struct.unpack_from("<Q", data, m.start() + 40)[0] <= len(data) - m.start()]
+    require(len(offsets) == 1, "未定位到唯一 SquashFS 文件系统")
+
+    def squash(mode, *paths):
+        return subprocess.check_output(["unsquashfs", "-o", str(offsets[0]), mode, str(image), *paths])
+
+    verify_root(lambda name: squash("-cat", name), squash("-ll").decode(errors="replace"))
+
+
+if __name__ == "__main__":
+    main()

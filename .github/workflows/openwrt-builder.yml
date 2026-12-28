@@ -182,6 +182,9 @@ jobs:
       with:
         tz: ${{ env.TZ }}
 
+    - name: 回归测试 USB 服务和配置加载
+      run: python3 -B -m unittest discover -s tests -v
+
     - name: Clone source code
       working-directory: /workdir
       run: |
@@ -809,6 +812,9 @@ jobs:
         cd openwrt
         echo "$(nproc) thread compile"
         make -j$(nproc) || make -j1 || make -j1 V=s
+        if [ "$PROFILE" = tianyi_tyfza1_2p5g ]; then
+          python3 -B "$GITHUB_WORKSPACE/tests/verify_firmware.py" bin/targets
+        fi
         echo "status=success" >> "$GITHUB_OUTPUT"
         # 只认「设备选择」行：CONFIG_TARGET_DEVICE_<conf>_DEVICE_<profile>=y
         # 旧写法 '^CONFIG_TARGET.*DEVICE.*=y' 会把 CONFIG_TARGET_PER_DEVICE_ROOTFS=y 也匹配进来，

@@ -1,5 +1,6 @@
 # 默认 LAN 桥和回环可访问打印、共享与下载管理，访客网络和隧道不放行。
 chain ty_usb_input {
 	type filter hook input priority -10; policy accept;
-	iifname != { "lo", "br-lan" } tcp dport { 445, 631, 9091, 9100-9102 } drop
+	iifname != { "lo", "br-lan" } tcp dport { 445, 631, 5357, 9091, 9100-9102 } drop
+	iifname != { "lo", "br-lan" } udp dport 3702 drop
 }

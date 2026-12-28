@@ -112,6 +112,7 @@ logger() { echo '重复设备' >&2; }
 mkdir() { :; }
 cupsd() { :; }
 pidof() { :; }
+cups_ready() { return 0; }
 lpadmin() { :; }
 ipp "$1" "$2" "$3"
 """

@@ -14,8 +14,12 @@
 	fi
 	if [ "$(uci -q get ksmbd.ty_share.path)" = /tmp/run/ty-usb/data/Shared ]; then
 		if ready data; then
-			/etc/init.d/ksmbd running || /etc/init.d/ksmbd start || logger -t ty-usb '共享启动失败'
+			if ! /etc/init.d/ksmbd running; then
+				/etc/init.d/ksmbd start || logger -t ty-usb '共享启动失败'
+				/etc/init.d/wsdd2 start || logger -t ty-usb '共享发现启动失败'
+			fi
 		else
+			/etc/init.d/wsdd2 stop
 			/etc/init.d/ksmbd stop
 		fi
 	fi
@@ -24,12 +28,12 @@
 		case "$(uci -q get 'transmission.@transmission[0].download_dir')" in
 			/tmp/run/ty-usb/data/Downloads) role=data;;
 			/tmp/run/ty-usb/logs/Downloads) role=logs;;
-			*) /etc/init.d/transmission stop; exit 0;;
+			*) /etc/init.d/transmission stop || logger -t ty-usb '下载服务停止失败'; exit 0;;
 		esac
 		if ready "$role"; then
 			/etc/init.d/transmission running || /etc/init.d/transmission start || logger -t ty-usb '下载启动失败'
 		else
-			/etc/init.d/transmission stop
+			/etc/init.d/transmission stop || logger -t ty-usb '下载服务停止失败'
 		fi
 		;;
 	esac

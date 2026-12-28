@@ -23,6 +23,23 @@ volume() {
 	info=$(block info "$dev") || return 1
 	[ "$(printf '%s\n' "$info" | sed -n 's/.* UUID="\([^"]*\)".*/\1/p')" = "$uuid" ] || return 1
 }
+check_fstab() {
+	# 禁用的探测项不占用磁盘，但保留用户已有条目，不覆盖命名配置。
+	local section state existing sections
+	[ -f /etc/config/fstab ] || return 0
+	sections=$(uci -q show fstab) || return 1
+	for section in $(printf '%s\n' "$sections" | sed -n 's/^fstab\.\([a-zA-Z0-9_@-]*\(\[[0-9]*\]\)\{0,1\}\)=mount$/\1/p'); do
+		state=$(uci -q get "fstab.$section.enabled" || printf 'unknown')
+		case "$state" in 0|false|no|off) continue;; esac
+		existing=$(uci -q get "fstab.$section.uuid" || printf 'none')
+		if [ "$(printf '%s' "$existing" | tr A-F a-f)" = "$(printf '%s' "$1" | tr A-F a-f)" ] ||
+		   [ "$(uci -q get "fstab.$section.target")" = "$base/$2" ] ||
+		   [ "$(uci -q get "fstab.$section.device")" = "$3" ]; then
+			echo '已有启用的挂载配置，请先核对挂载点' >&2
+			return 1
+		fi
+	done
+}
 bind_disk() {
 	local role="$1" uuid="$2" dev options gid uid
 	valid_role "$role" && valid_uuid "$uuid" || return 1
@@ -31,9 +48,7 @@ bind_disk() {
 	if awk -v d="$dev" -v t="$base/$role" '$1==d || $2==t {seen=1} END{exit !seen}' /proc/mounts; then
 		echo '分区或目标已挂载，请检查现有配置' >&2; return 1
 	fi
-	if uci -q show fstab | grep -Fq ".uuid='$uuid'"; then
-		echo 'UUID 已有挂载配置，拒绝重复绑定' >&2; return 1
-	fi
+	check_fstab "$uuid" "$role" "$dev" || return 1
 	if uci -q get "fstab.ty_$role" >/dev/null; then
 		echo '角色已配置，换盘前请在挂载点页面核对并解除旧绑定' >&2; return 1
 	fi
@@ -94,12 +109,13 @@ guard() {
 bt_target() {
 	valid_role "$1" && volume "$1" || return 1
 	local cfg='transmission.@transmission[0]' root="$base/$1"
-	/etc/init.d/transmission stop
 	uci set "$cfg.enabled=0"
 	uci set "$cfg.config_dir=$root/.ty-bt"
 	uci set "$cfg.download_dir=$root/Downloads"
 	uci set "$cfg.incomplete_dir=$root/.ty-incomplete"
 	uci commit transmission
+	# 保留 procd 的配置触发器，让下一次 LuCI 启用可以正常拉起服务。
+	/etc/init.d/transmission start
 	echo '已选定下载盘，请在 LuCI 设置 RPC 用户和独立密码后启用下载。'
 }
 share() {
@@ -127,12 +143,31 @@ share() {
 	uci set ksmbd.ty_downloads.browseable=yes
 	uci commit ksmbd
 	/etc/init.d/ksmbd restart
+	/etc/init.d/wsdd2 restart || logger -t ty-usb "共享已配置，发现服务未就绪"
+}
+write_logs() {
+	local folder="$base/logs/.ty-log"
+	volume logs || return 1
+	for entry in "$folder" "$folder/system.log" "$folder/system.log.old"; do
+		[ ! -L "$entry" ] || { logger -t ty-logs '拒绝日志符号链接'; return 1; }
+	done
+	umask 077
+	mkdir -p "$folder"
+	# 以实际文件系统的目录为工作目录，卸载后绝不重新解析到空挂载点。
+	cd "$folder"
+	volume logs || return 1
+	exec /sbin/logread -f -F ./system.log -S 4096 -p /var/run/ty-logread.pid
+}
+usage() {
+	echo 'ty-storage disk data|logs UUID / bt data|logs / share / ready data|logs' >&2
+	exit 2
 }
 case "${1:-}" in
-	disk) bind_disk "$2" "$3";;
-	ready) volume "$2";;
-	guard) guard "$2";;
-	bt) bt_target "$2";;
-	share) share;;
-	*) echo 'ty-storage disk data|logs UUID / bt data|logs / share / ready data|logs' >&2; exit 2;;
+	disk) [ "$#" -eq 3 ] || usage; bind_disk "$2" "$3";;
+	ready) [ "$#" -eq 2 ] || usage; volume "$2";;
+	guard) [ "$#" -eq 2 ] || usage; guard "$2";;
+	bt) [ "$#" -eq 2 ] || usage; bt_target "$2";;
+	share) [ "$#" -eq 1 ] || usage; share;;
+	log) [ "$#" -eq 1 ] || usage; write_logs;;
+	*) usage;;
 esac

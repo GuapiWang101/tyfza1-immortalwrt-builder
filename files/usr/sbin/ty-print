@@ -39,13 +39,56 @@ refresh() {
 			if [ -L "$link" ]; then rm "$link"; fi
 			continue
 		fi
-		chgrp lp "$dev"
-		chmod 660 "$dev"
+		if ! chgrp lp "$dev" || ! chmod 660 "$dev" ||
+		   [ "$(identity "${dev##*/}")" != "$key" ]; then
+			logger -t ty-print "打印机槽位 $i 状态发生变化，暂停此队列"
+			if [ -L "$link" ]; then rm "$link"; fi
+			continue
+		fi
 		if [ ! -L "$link" ] || [ "$(readlink "$link")" != "$dev" ]; then
 			ln -sf "$dev" "$link"
 		fi
 	done
 	/etc/init.d/p910nd start 9>&-
+}
+# 就绪检查使用本地套接字，避免进程已存在但尚不能管理队列。
+sock=/var/run/cups/cups.sock
+queues=/etc/cups/printers.conf
+cups_ready() {
+	LC_ALL=C timeout 2 lpstat -h "$sock" -r 2>/dev/null | grep -q '^scheduler is running'
+}
+ensure_cups() {
+	local left=5
+	mkdir -p /var/run/cups /var/spool/cups/tmp /var/cache/cups /etc/avahi/services || return 1
+	cupsd -t || return 1
+	if ! pidof cupsd >/dev/null; then
+		/etc/init.d/cupsd start 9>&- || return 1
+	fi
+	while ! cups_ready; do
+		[ "$left" -gt 0 ] || { echo 'CUPS 套接字未就绪' >&2; return 1; }
+		left=$((left - 1))
+		sleep 1
+	done
+}
+queue_present() {
+	grep -Eiq "^<(Default)?Printer[[:space:]]+USB$1>" "$queues"
+}
+stop_if_empty() {
+	[ -r "$queues" ] || return 0
+	# cupsd 会延迟写回 printers.conf，向运行中的调度器核对是否还有其他队列。
+	local remaining
+	remaining=$(LC_ALL=C timeout 3 lpstat -h "$sock" -a) || return 1
+	if [ -z "$remaining" ] && ! grep -Eiq '^<(Default)?Class[[:space:]]' /etc/cups/classes.conf; then
+		/etc/init.d/cupsd disable || return 1
+		if pidof cupsd >/dev/null; then /etc/init.d/cupsd stop 9>&- || return 1; fi
+	fi
+}
+# 只对明确支持原始格式的打印机开放 IPP，不能将驱动型 USB 设备伪装成 AirPrint。
+driver_only() {
+	local node
+	node=$(readlink -f "$sys/$1/device") || return 1
+	[ -r "${node%/*}/product" ] || return 1
+	grep -Eiq 'L121[08]([^0-9]|$)|DCP[- ]?7040([^0-9]|$)' "${node%/*}/product"
 }
 ipp() {
 	local i="$1" mode="$2" formats subtype urf xml
@@ -59,13 +102,12 @@ ipp() {
 		subtype='<subtype>_universal._sub._ipp._tcp</subtype>'
 		urf="<txt-record>URF=$3</txt-record>"
 	fi
-	mkdir -p /var/run/cups /var/spool/cups/tmp /var/cache/cups /etc/avahi/services
-	cupsd -t
-	/etc/init.d/cupsd enable
-	if ! pidof cupsd >/dev/null; then
-		/etc/init.d/cupsd start 9>&-
+	ensure_cups
+	if ! lpadmin -h "$sock" -p "USB$i" -E -v "socket://127.0.0.1:910$i" -m raw -o printer-is-shared=true; then
+		stop_if_empty || logger -t ty-print '无法确认 CUPS 是否空闲'
+		return 1
 	fi
-	lpadmin -h /var/run/cups/cups.sock -p "USB$i" -E -v "socket://127.0.0.1:910$i" -m raw -o printer-is-shared=true
+	/etc/init.d/cupsd enable
 	xml="/etc/avahi/services/ty-ipp$i.service"
 	cat > "$xml.new" <<XML
 <?xml version="1.0" standalone="no"?>
@@ -89,11 +131,17 @@ XML
 	/etc/init.d/avahi-daemon restart 9>&-
 }
 drop_ipp() {
-	local xml="/etc/avahi/services/ty-ipp$1.service"
+	local xml="/etc/avahi/services/ty-ipp$1.service" status=0
 	[ -f "$xml" ] || return 0
-	lpadmin -h /var/run/cups/cups.sock -x "USB$1"
-	rm "$xml"
-	/etc/init.d/avahi-daemon restart 9>&-
+	if ensure_cups && lpadmin -h "$sock" -x "USB$1"; then
+		stop_if_empty || status=1
+	elif queue_present "$1"; then
+		logger -t ty-print "USB$1 的 CUPS 队列未删除，请检查后再使用此槽位"
+		status=1
+	fi
+	rm "$xml" || return 1
+	/etc/init.d/avahi-daemon restart 9>&- || return 1
+	return "$status"
 }
 bind_printer() {
 	local i="$1" device="$2" mode="$3" key other j
@@ -123,7 +171,16 @@ bind_printer() {
 			echo '请先解除该队列的旧绑定' >&2; return 1
 		fi
 	done
-	if [ "$mode" = raw ]; then drop_ipp "$i"; fi
+	if [ "$mode" != raw ] && driver_only "$device"; then
+		echo '该机型需要对应驱动，请用 raw 模式' >&2
+		return 1
+	fi
+	if queue_present "$i" && [ ! -f "/etc/avahi/services/ty-ipp$i.service" ]; then
+		echo '槽位已有非托管或未清理的 CUPS 队列，拒绝覆盖' >&2
+		return 1
+	fi
+	# IPP 失败不能留下新建的直通绑定。
+	if [ "$mode" = raw ]; then drop_ipp "$i"; else ipp "$i" "$mode" "$4"; fi
 	uci set "p910nd.ty$i=p910nd"
 	uci set "p910nd.ty$i.identity=$key"
 	uci set "p910nd.ty$i.device=/dev/ty-printer$i"
@@ -134,9 +191,13 @@ bind_printer() {
 	uci set "p910nd.ty$i.mdns=0"
 	uci commit p910nd
 	refresh
-	if [ "$mode" != raw ]; then ipp "$i" "$mode" "$4"; fi
+}
+usage() {
+	echo 'ty-print list | bind 0..2 lpN raw|pdf|air [URF] | unbind 0..2' >&2
+	exit 2
 }
 main() {
+	local result=0
 	mkdir -p /var/lock
 	exec 9>/var/lock/ty-print.lock
 	flock -x 9
@@ -152,14 +213,17 @@ main() {
 				printf '\n'
 			done;;
 		refresh) refresh;;
-		bind) bind_printer "$2" "$3" "$4" "${5:-}";;
+		bind)
+			[ "$#" -eq 4 ] || [ "$#" -eq 5 ] || usage
+			bind_printer "$2" "$3" "$4" "${5:-}";;
 		unbind)
-			slot_ok "$2" || exit 2
-			drop_ipp "$2"
+			[ "$#" -eq 2 ] && slot_ok "$2" || usage
+			drop_ipp "$2" || result=1
 			uci delete "p910nd.ty$2"
 			uci commit p910nd
-			refresh;;
-		*) echo 'ty-print list | bind 0..2 lpN raw|pdf|air [URF] | unbind 0..2' >&2; exit 2;;
+			refresh
+			return "$result";;
+		*) usage;;
 	esac
 }
 main "$@"

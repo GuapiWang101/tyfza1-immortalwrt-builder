@@ -29,8 +29,16 @@
 		uci set "$t.speed_limit_up=256"
 		uci commit transmission
 	fi
-	# 没有配置 IPP 队列时不常驻打印调度程序。
-	if ! grep -q "^<.*Printer " /etc/cups/printers.conf 2>/dev/null; then
+	# 升级仅迁移与旧版出厂文件逐字节相同的队列，不覆盖管理员修改。
+	if [ -f /etc/cups/printers.conf ] && [ ! -L /etc/cups/printers.conf ]; then
+		sum=$(sha256sum /etc/cups/printers.conf)
+		if [ "${sum%% *}" = 34039cc9c1304648483a66b38afb38d59d2c24510b6d38ab27e0e692510bc867 ]; then
+			printf '%s\n' '# 空白出厂配置' > /etc/cups/printers.conf
+		fi
+	fi
+	# 无队列时不启动调度程序。
+	if ! grep -Eiq '^<(Default)?Printer[[:space:]]' /etc/cups/printers.conf &&
+	   ! grep -Eiq '^<(Default)?Class[[:space:]]' /etc/cups/classes.conf; then
 		/etc/init.d/cupsd disable
 	fi
 )
