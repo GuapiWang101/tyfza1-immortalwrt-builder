@@ -173,12 +173,15 @@ patch_service("ksmbd", "ksmbd-tools/files/ksmbd.init", [
 		return 0
 	fi
 '''),
+    ('[ -e /sys/module/ksmbd ] && stop_service', '[ -e /sys/module/ksmbd ] && stop_service reload'),
     ('	procd_close_instance', '''	procd_close_instance
-	cp /usr/share/ty-smb.service /var/run/ty-smb.service || { logger -t ksmbd "无法发布共享"; return 1; }
-	/etc/init.d/avahi-daemon reload || logger -t ksmbd "无法更新局域网发现"'''),
+	if ! cmp -s /usr/share/ty-smb.service /var/run/ty-smb.service; then
+		cp /usr/share/ty-smb.service /var/run/ty-smb.service || { logger -t ksmbd "无法发布共享"; return 1; }
+		/etc/init.d/avahi-daemon reload || logger -t ksmbd "无法更新局域网发现"
+	fi'''),
     ('stop_service()\n{', '''stop_service()
 {
-	if [ -f /var/run/ty-smb.service ]; then
+	if [ "${1:-}" != reload ] && [ -f /var/run/ty-smb.service ]; then
 		rm /var/run/ty-smb.service || return 1
 		/etc/init.d/avahi-daemon reload || logger -t ksmbd "无法撤回共享发现"
 	fi'''),

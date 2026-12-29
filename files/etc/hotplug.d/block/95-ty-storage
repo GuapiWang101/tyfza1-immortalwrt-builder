@@ -6,6 +6,7 @@
 	[ -d /var/lock ] || exit 0
 	exec 8>/var/lock/ty-disks.lock || exit 1
 	flock -x 8 || exit 1
+	discover=0
 	ready() { /usr/libexec/ty-storage ready "$1"; }
 	if [ "$(uci -q get ty_mobile.main.enabled)" = 1 ]; then
 		if ready "$(uci -q get ty_mobile.main.disk)"; then
@@ -23,7 +24,7 @@
 		if ready data; then
 			if ! /etc/init.d/ksmbd running; then
 				/etc/init.d/ksmbd start || logger -t ty-usb '共享启动失败'
-				/etc/init.d/wsdd2 start || logger -t ty-usb '共享发现启动失败'
+				discover=1
 			fi
 		else
 			/etc/init.d/wsdd2 stop
@@ -44,4 +45,18 @@
 		fi
 		;;
 	esac
+	# 仅处理本次移除事件对应的已消失块设备，保留新插入的盘与其他挂载。
+	if [ "$ACTION" = remove ] && [ ! -b "/dev/$DEVNAME" ]; then
+		for role in data logs; do
+			point="/tmp/run/ty-usb/$role"
+			[ "$(uci -q get "fstab.ty_$role.target")" = "$point" ] || continue
+			mounted=$(awk -v p="$point" '$2==p{print $1}' /proc/mounts)
+			[ "$mounted" = "/dev/$DEVNAME" ] && [ ! -b "$mounted" ] || continue
+			/usr/bin/umount -l "$point" || logger -t ty-usb "移除后清理 $role 挂载失败"
+		done
+	fi
+	exec 8>&-
+	if [ "$discover" = 1 ] && ready data; then
+		/etc/init.d/wsdd2 start || logger -t ty-usb '共享发现启动失败'
+	fi
 )

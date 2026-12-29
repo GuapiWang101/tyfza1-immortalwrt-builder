@@ -7,7 +7,7 @@ output=${1:?请提供新的 .sqfs 绝对路径}
 docker build --platform linux/arm64 --network host -t ty-mobile:local .
 id=$(docker create --network none ty-mobile:local)
 trap 'docker container rm "$id" >/dev/null' EXIT
-docker export "$id" | sqfstar -comp xz -b 128K -processors 2 -no-progress -no-xattrs "$output" \
+docker export "$id" | sqfstar -root-uid 0 -root-gid 0 -root-mode 0755 -comp xz -b 128K -processors 2 -no-progress -no-xattrs "$output" \
   .dockerenv etc/hostname etc/resolv.conf etc/shadow etc/gshadow etc/shadow- etc/gshadow- etc/ssl/private var/lib/apt/lists
 shasum -a 256 "$output" | cut -d ' ' -f1 > ../files/etc/ty-mobile.sha256
 echo "外置打印包已生成。重新构建后须同步固件内校验值。"

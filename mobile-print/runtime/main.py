@@ -9,6 +9,8 @@ import signal
 import subprocess
 import sys
 import tempfile
+import uuid
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -19,6 +21,15 @@ MODELS = {'brother': 'Brother DCP-7040', 'epson': 'Epson L1218 (ESC-P-R test)'}
 FORMATS = {'application/pdf': b'%PDF-', 'image/jpeg': b'\xff\xd8\xff',
            'image/png': b'\x89PNG\r\n\x1a\n'}
 LIMIT = 16 * 1024 * 1024
+
+
+def document_type(declared, header):
+    # 允许手机文件选择器遗漏 MIME，拒绝声明类型与文件头冲突。
+    declared = {'image/jpg': 'image/jpeg'}.get(declared, declared)
+    for kind, signature in FORMATS.items():
+        if header.startswith(signature) and declared in (None, '', 'application/octet-stream', kind):
+            return kind
+    return None
 
 
 def prepare(address, queues):
@@ -92,9 +103,28 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404, {})
         return self.reply(200, (ROOT / (self.path[1:] or 'index.html')).read_bytes(), mime)
 
+    def cancel(self):
+        # 仅接受当前浏览器持有的随机凭据。任务编号及 CUPS 身份均取自服务端。
+        ticket = self.headers.get('X-Print-Receipt', '')
+        record = self.server.receipts.get(ticket)
+        if not record or record[0] < time.monotonic():
+            return self.reply(403, {})
+        _, owner, job = record
+        try:
+            subprocess.run(['cancel', '-h', CUPS, '-U', owner, job], check=True,
+                           timeout=5, capture_output=True, stdin=subprocess.DEVNULL)
+        except subprocess.CalledProcessError:
+            return self.reply(409, {})
+        except (OSError, subprocess.TimeoutExpired):
+            return self.reply(503, {})
+        del self.server.receipts[ticket]
+        return self.reply(200, {'job': job})
+
     def do_POST(self):
         if not self.allowed() or self.headers.get('X-Print-Request') != 'local':
             return self.reply(403, {})
+        if self.path == '/api/cancel':
+            return self.cancel()
         match = re.fullmatch(r'/api/print/(brother|epson)/([1-3])', self.path)
         if not match or match[1] not in self.server.queues:
             return self.reply(404, {})
@@ -103,8 +133,12 @@ class Handler(BaseHTTPRequestHandler):
         length = self.headers['Content-Length']
         if not re.fullmatch(r'[1-9][0-9]{0,7}', length) or int(length) > LIMIT:
             return self.reply(413, {})
-        mime = self.headers.get_content_type()
-        if mime not in FORMATS:
+        declared = self.headers.get_content_type() if self.headers.get('Content-Type') else None
+        if len(self.headers.get_all('Content-Type', [])) > 1:
+            return self.reply(400, {})
+        prefix = self.rfile.read(min(8, int(length)))
+        mime = document_type(declared, prefix)
+        if not mime:
             return self.reply(415, {})
         try:
             if shutil.disk_usage(JOBS).free < 256 * 1024 * 1024:
@@ -112,22 +146,34 @@ class Handler(BaseHTTPRequestHandler):
             if match[1] not in status():
                 return self.reply(503, {})
             with tempfile.NamedTemporaryFile(dir=JOBS) as spool:
-                remaining = int(length)
+                spool.write(prefix)
+                remaining = int(length) - len(prefix)
                 while remaining:
                     part = self.rfile.read(min(65536, remaining))
                     if not part:
                         return self.reply(400, {})
-                    if remaining == int(length) and not part.startswith(FORMATS[mime]):
-                        return self.reply(415, {})
                     spool.write(part)
                     remaining -= len(part)
                 spool.flush()
-                job = subprocess.run(['lp', '-h', CUPS, '-d', match[1], '-n', match[2],
+                # 网页任务不能共用系统账户 lp 作为取消身份。
+                owner = 'web-' + uuid.uuid4().hex
+                job = subprocess.run(['lp', '-h', CUPS, '-U', owner, '-d', match[1], '-n', match[2],
                                       '-t', 'Mobile', '-o', 'media=A4', '-o', 'fit-to-page',
                                       '-o', 'document-format=' + mime, spool.name],
                                      timeout=30, check=True, capture_output=True, text=True)
                 ident = re.search(r'\b(?:brother|epson)-[0-9]+\b', job.stdout)
-                return self.reply(202, {'job': ident[0] if ident else ''})
+                if not ident:
+                    return self.reply(202, {'job': ''})
+                tickets = self.server.receipts
+                now = time.monotonic()
+                for key in list(tickets):
+                    if tickets[key][0] < now:
+                        del tickets[key]
+                if len(tickets) >= 32:
+                    del tickets[next(iter(tickets))]
+                ticket = uuid.uuid4().hex
+                tickets[ticket] = (now + 300, owner, ident[0])
+                return self.reply(202, {'job': ident[0], 'receipt': ticket})
         except (subprocess.SubprocessError, OSError) as error:
             print('打印提交异常', type(error).__name__, file=sys.stderr)
             return self.reply(503, {})
@@ -148,7 +194,7 @@ def main():
     resource.setrlimit(resource.RLIMIT_AS, (224 << 20, 224 << 20))
     resource.setrlimit(resource.RLIMIT_FSIZE, (96 << 20, 96 << 20))
     os.environ.clear()
-    os.environ.update(PATH='/usr/sbin:/usr/bin:/sbin:/bin', HOME='/jobs', LANG='C', TMPDIR='/jobs/spool/tmp')
+    os.environ.update(PATH='/usr/sbin:/usr/bin:/sbin:/bin', HOME='/jobs', LANG='C', MALLOC_ARENA_MAX='2', TMPDIR='/jobs/spool/tmp')
     prepare(address, queues)
     args = ['/usr/sbin/cupsd', '-s', '/jobs/etc/cups-files.conf', '-c', '/jobs/etc/cupsd.conf']
     subprocess.run(args + ['-t'], check=True)
@@ -158,6 +204,7 @@ def main():
     cups = subprocess.Popen(args + ['-f'], start_new_session=True)
     try:
         with HTTPServer((address, 8632), Handler) as web:
+            web.receipts = {}
             web.queues = queues
             web.hosts = {address + ':8632'}
             web.timeout = 1

@@ -15,7 +15,8 @@ def submit(name, mime, data):
     client.request('POST', '/api/print/' + name + '/1', data,
                    {'Content-Type': mime, 'X-Print-Request': 'local'})
     reply = client.getresponse()
-    print('网页提交', reply.status, reply.read(), flush=True)
+    reply.read()
+    print('网页提交', reply.status, flush=True)
     return reply.status
 
 
@@ -62,11 +63,72 @@ def capture(name, fmt, data):
         assert len(output) > 300 and (b'@PJL' if name == 'brother' else b'@EJL') in output
 
 
+
+def chinese_pdf():
+    """未嵌字的 Adobe-GB1 测试页，内容为“中文”两字。"""
+    stream = b'BT /F1 42 Tf 20 30 Td <4e2d6587> Tj ET\n'
+    parts = [
+        b'<< /Type /Catalog /Pages 2 0 R >>',
+        b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 150 100] /Resources << /Font << /F1 4 0 R >> >> /Contents 6 0 R >>',
+        b'<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light /Encoding /UniGB-UCS2-H /DescendantFonts [5 0 R] >>',
+        b'<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >> /FontDescriptor 7 0 R >>',
+        b'<< /Length %d >>\nstream\n' % len(stream) + stream + b'endstream',
+        b'<< /Type /FontDescriptor /FontName /STSong-Light /Flags 6 /FontBBox [-250 -143 1000 857] /ItalicAngle 0 /Ascent 857 /Descent -143 /CapHeight 700 /StemV 80 >>']
+    data, offsets = b'%PDF-1.4\n', []
+    for index, obj in enumerate(parts, 1):
+        offsets.append(len(data))
+        data += b'%d 0 obj\n' % index + obj + b'\nendobj\n'
+    data += (b'xref\n0 8\n0000000000 65535 f \n' +
+             b''.join(b'%010d 00000 n \n' % n for n in offsets) +
+             b'trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n' % len(data))
+    page = base / 'chinese.pdf'
+    page.write_bytes(data)
+    result = subprocess.run(['gs', '-dSAFER', '-dBATCH', '-dNOPAUSE', '-sDEVICE=pgmraw', '-r72',
+                             '-sOutputFile=/tmp/cn.pgm', str(page)], capture_output=True, check=True)
+    pixels = (base / 'cn.pgm').read_bytes()[-15000:]
+    assert b'uming.ttc' in result.stdout + result.stderr
+    assert b'error reading a stream' not in (result.stdout + result.stderr).lower()
+    # 检查“中”的竖笔和外框横笔，防止进程成功退出但实际使用西文字体。
+    ink = lambda x,y: pixels[y * 150 + x] < 200
+    assert max(sum(ink(x,y) for y in range(32,75)) for x in range(37,46)) >= 30
+    assert sum(sum(ink(x,y) for x in range(22,60)) >= 26 for y in range(30,75)) >= 2
+    print('中文字体与实际字形通过')
+    return page
+
+
+def cancel_test():
+    import struct
+    import re
+    response = subprocess.check_output(['lp','-U','owner1','-h','127.0.0.1:8631','-d','brother',
+                                       '-H','hold',str(base/'chinese.pdf')], text=True)
+    job = int(re.search(r'brother-(\d+)', response)[1])
+
+    def attr(tag, key, value):
+        return struct.pack('>BH',tag,len(key))+key+struct.pack('>H',len(value))+value
+
+    for name in (b'owner2', b'owner1'):
+        body = (struct.pack('>BBHIB',2,0,8,1,1) +
+                attr(71,b'attributes-charset',b'utf-8')+attr(72,b'attributes-natural-language',b'en')+
+                attr(69,b'printer-uri',b'ipp://127.0.0.1:8631/printers/brother')+
+                attr(33,b'job-id',struct.pack('>I',job))+attr(66,b'requesting-user-name',name)+b'\x03')
+        client = http.client.HTTPConnection('127.0.0.1',8631,timeout=4)
+        client.request('POST','/printers/brother',body,{'Content-Type':'application/ipp'})
+        reply = client.getresponse()
+        result = reply.read()
+        client.close()
+        pending = subprocess.check_output(['lpstat','-h','127.0.0.1:8631','-o'], text=True)
+        print('取消测试',name,reply.status, result[2:4].hex(),pending.strip()[:24])
+        assert (f'brother-{job} ' in pending) == (name != b'owner1')
+
+
 if __name__ == '__main__':
     ps = b'%!PS\n/Helvetica findfont 18 scalefont setfont 72 720 moveto (TYFZA1 Print Test) show showpage\n'
     for device, ext in [('pdfwrite', 'pdf'), ('jpeg', 'jpg'), ('png16m', 'png')]:
         subprocess.run(['gs', '-q', '-dBATCH', '-dSAFER', '-dNOPAUSE', '-sPAPERSIZE=a4', '-r72',
                         '-sDEVICE=' + device, '-sOutputFile=/tmp/test.' + ext, '-'], input=ps, check=True)
+    chinese_pdf()
+    cancel_test()
     raster(3)
     raster(4)
     assert submit('brother', 'image/jpeg', b'invalid') == 415
@@ -77,3 +139,4 @@ if __name__ == '__main__':
         for ext, mime in [('pdf', 'application/pdf'), ('jpg', 'image/jpeg'), ('png', 'image/png'),
                           ('pwg', 'image/pwg-raster'), ('urf', 'image/urf')]:
             capture(name, mime, base / ('test.' + ext))
+        capture(name, 'application/pdf', base / 'chinese.pdf')

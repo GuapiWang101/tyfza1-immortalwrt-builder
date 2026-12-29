@@ -153,9 +153,9 @@ jobs:
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |
-        # ⚠ 必须和 restore/save 用同一个 key 前缀（v3），
-        #   否则这条会看到旧版缓存存在 → 判定「无需重编」→ v3 永远建不起来。
-        KEY="toolchain-v3-${{ steps.tc.outputs.fingerprint }}"
+        # ⚠ 必须和 restore/save 用同一个 key 前缀（v4），
+        #   否则这条会看到旧版缓存存在 → 判定「无需重编」→ v4 永远建不起来。
+        KEY="toolchain-v4-${{ steps.tc.outputs.fingerprint }}"
         echo "要查的 key: $KEY"
 
         if [ "$FORCE_REBUILD" = "true" ]; then
@@ -194,13 +194,7 @@ jobs:
           /workdir/openwrt/staging_dir/toolchain-*
           /workdir/openwrt/build_dir/toolchain-*
           /workdir/openwrt/build_dir/host
-        key: toolchain-v3-${{ steps.tc.outputs.fingerprint }}
-        # v2（内容齐，但戳记只推到「现在」）→ v1（只有 staging_dir）依次兜底。
-        # 前缀命中 v2 时，下面的「修正缓存时间戳」会把戳记推到未来，
-        # 于是工具链不会重编，编完直接存成 v3。
-        restore-keys: |
-          toolchain-v2-${{ steps.tc.outputs.fingerprint }}
-          toolchain-${{ steps.tc.outputs.fingerprint }}
+        key: toolchain-v4-${{ steps.tc.outputs.fingerprint }}
 
     - name: 修正缓存时间戳
       # 源码刚 clone（mtime=现在），缓存里的戳记是几天前 → make 会判定全部要重编。
@@ -243,7 +237,7 @@ jobs:
 
     - name: 编译工具链
       id: build
-      if: steps.check.outputs.need_build == 'true'
+      if: steps.check.outputs.need_build == 'true' || steps.restore.outputs.cache-hit != 'true'
       run: |
         cd /workdir/openwrt
         echo "开始编译 tools/ + toolchain/（$(nproc) 线程）"
@@ -263,17 +257,18 @@ jobs:
         echo "✅ 完成戳: $STAMP"
         ls -d staging_dir/toolchain-* build_dir/toolchain-* build_dir/host 2>/dev/null || true
 
+    - name: 核对工具链和宿主工具
+      working-directory: /workdir/openwrt
+      run: |
+        set -euo pipefail
+        compgen -G 'staging_dir/host/stamp/.tools_compile_*' >/dev/null
+        compgen -G 'staging_dir/toolchain-*/stamp/.gcc_final_installed' >/dev/null
+        gcc=(staging_dir/toolchain-*/bin/aarch64-*-gcc)
+        "${gcc[0]}" -dumpmachine | grep -E '^aarch64-.*linux-musl'
+
     - name: 保存工具链缓存
       id: save
-      # ⚠ 不能写成 `steps.build.outcome == 'success'`：
-      #   「检查是否已有缓存」判定命中时 steps.build 是 skipped，条件恒为 false，
-      #   于是这个 workflow 就变成「查完说有缓存、然后什么都不做」——
-      #   而那个缓存是固件构建顺手存的（它只存 staging_dir，没有 build_dir）。
-      #   这里要的是「本次结束时工作区里确实有完整工具链」就存。
-      if: >-
-        success()
-        && steps.build.outcome != 'failure'
-        && (steps.build.outcome == 'success' || steps.restore.outputs.cache-hit == 'true')
+      if: success() && steps.restore.outputs.cache-hit != 'true' && steps.tc.outputs.fingerprint != ''
       uses: actions/cache/save@v5
       with:
         # 四块缺一不可：
@@ -285,7 +280,7 @@ jobs:
           /workdir/openwrt/staging_dir/toolchain-*
           /workdir/openwrt/build_dir/toolchain-*
           /workdir/openwrt/build_dir/host
-        key: toolchain-v3-${{ steps.tc.outputs.fingerprint }}
+        key: toolchain-v4-${{ steps.tc.outputs.fingerprint }}
 
     - name: 结果汇总
       if: always()
@@ -297,7 +292,7 @@ jobs:
           echo "|---|---|"
           echo "| 指纹 | \`${{ steps.tc.outputs.fingerprint }}\` |"
           echo "| 基准 SoC | \`${SOC}\` |"
-          if [ "${{ steps.check.outputs.need_build }}" = "true" ]; then
+          if [ "${{ steps.build.outcome }}" = "success" ]; then
             echo "| 是否重新编译 | 是 |"
             echo "| 编译耗时 | ${{ steps.build.outputs.elapsed }} 秒 |"
           else

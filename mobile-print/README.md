@@ -17,4 +17,4 @@ docker exec -i -e HOME=/tmp ty-check python3 - < smoke.py
 docker stop ty-check
 ```
 
-smoke.py 检查 IPP 属性、拒绝非法提交以及两种驱动输出。PDF、PWG Raster 和 Apple Raster 经 IPP 提交，JPEG、PNG 经网页接口提交。验收依据是对应 TCP 端口收到有正确指令头的输出，不能替代三端手机与两台真实打印机的出纸验收。
+smoke.py 检查未嵌字 PDF 的中文笔画、IPP 同名与异名任务取消、IPP 属性、拒绝非法提交以及两种驱动输出。PDF、PWG Raster 和 Apple Raster 经 IPP 提交，JPEG、PNG 经网页接口提交。验收依据是对应 TCP 端口收到有正确指令头的输出，不能替代三端手机与两台真实打印机的出纸验收。

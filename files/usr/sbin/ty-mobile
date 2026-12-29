@@ -38,10 +38,58 @@ disk_check() {
 	[ -f "$image" ] && [ ! -L "$image" ] || { echo '打印盘根目录缺少 ty-mobile.sqfs' >&2; return 1; }
 	ls -nd "$image" | awk '$3==0 && substr($1,6,1)!="w" && substr($1,9,1)!="w"{ok=1} END{exit !ok}' ||
 		{ echo '打印包须属于 root，且不可由其他账户写入' >&2; return 1; }
-	[ "$(df -Pk "$disk" | awk 'END{print $4}')" -ge 524288 ] || { echo '打印盘可用空间不足 512 MiB' >&2; return 1; }
 }
 notify_avahi() {
 	/etc/init.d/avahi-daemon reload || logger -t ty-mobile '局域网广播更新失败'
+}
+volume_id() {
+	awk -v d="$disk" '$5==d {print $1 ":" $3}' /proc/self/mountinfo
+}
+same_volume() {
+	[ -n "$volume" ] && [ "$(volume_id)" = "$volume" ] &&
+		/usr/libexec/ty-storage ready "$bound_role"
+}
+managed() {
+	local dir="$1" mark="$1/.ty-managed-v1"
+	[ -d "$dir" ] && [ ! -L "$dir" ] && [ -d "$dir/jobs" ] && [ ! -L "$dir/jobs" ] &&
+		[ -f "$mark" ] && [ ! -L "$mark" ] &&
+		[ "$(ls -nd "$dir" | awk '{print $1 ":" $3}')" = drwx------:0 ] &&
+		[ "$(ls -nd "$mark" | awk '{print $1 ":" $3}')" = -rw-------:0 ] &&
+		[ "$(cat "$mark")" = "ty-mobile-v1:${dir##*/}" ]
+}
+clear_jobs() {
+	# 仅在已核对摘要的只读运行环境中，以 lp 身份清理本次绑定的作业目录。
+	same_volume && mountpoint -q "$root" && mountpoint -q "$root/jobs" || return 1
+	timeout 6 chroot "$root" /usr/bin/python3 -IB - <<'CLEAN'
+import os, shutil
+from pathlib import Path
+os.setgroups([])
+os.setgid(7)
+os.setuid(7)
+for item in Path('/jobs').iterdir():
+    if item.is_symlink() or item.is_file():
+        item.unlink()
+    elif item.is_dir():
+        shutil.rmtree(item)
+CLEAN
+}
+finish_spool() {
+	same_volume && managed "$1" || return 1
+	rmdir "$1/jobs" && rm "$1/.ty-managed-v1" && rmdir "$1"
+}
+reclaim() {
+	local dir name
+	for dir in "$disk"/.ty-print.??????; do
+		managed "$dir" || continue
+		name=${dir##*/}
+		# 跳过本身、子目录或别处仍在使用的绑定挂载。
+		awk -v n="/$name/" -v d="$dir/" 'index($4 "/",n) || index($5 "/",d)==1 {busy=1} END{exit busy}' /proc/self/mountinfo || continue
+		same_volume || return 1
+		/usr/bin/mount -o bind "$dir/jobs" "$root/jobs" || return 1
+		clear_jobs || logger -t ty-mobile '上次作业尚未清空'
+		/usr/bin/umount "$root/jobs" || return 1
+		finish_spool "$dir" || logger -t ty-mobile '保留未清空的历史作业目录'
+	done
 }
 cleanup() {
 	trap - EXIT TERM INT
@@ -56,20 +104,8 @@ cleanup() {
 		kill -TERM "$child" || logger -t ty-mobile '进程已退出'
 		wait "$child" || logger -t ty-mobile '服务异常终止'
 	fi
-	if [ -n "$spool" ] && mountpoint -q "$root/jobs" && mountpoint -q "$root"; then
-		# 仅清理本次创建的独立目录，保留外置盘上其他内容。
-		chroot "$root" /usr/bin/python3 -IB - <<'CLEAN' || logger -t ty-mobile '临时作业清理未完成'
-import os, shutil
-from pathlib import Path
-os.setgroups([])
-os.setgid(7)
-os.setuid(7)
-for item in Path('/jobs').iterdir():
-    if item.is_symlink() or item.is_file():
-        item.unlink()
-    elif item.is_dir():
-        shutil.rmtree(item)
-CLEAN
+	if [ -n "$spool" ] && same_volume && managed "$spool"; then
+		clear_jobs || logger -t ty-mobile '临时作业待下次挂载回收'
 	fi
 	for p in tmp jobs dev/zero dev/urandom dev/random dev/null dev .; do
 		if mountpoint -q "$root/$p"; then
@@ -79,8 +115,8 @@ CLEAN
 	if [ -n "$loopdev" ]; then
 		losetup -d "$loopdev" || logger -t ty-mobile '释放只读回环设备失败'
 	fi
-	if [ -n "$spool" ] && [ -d "$spool" ]; then
-		rmdir "$spool" || logger -t ty-mobile '保留未清空的作业目录'
+	if [ -n "$spool" ] && same_volume; then
+		finish_spool "$spool" || logger -t ty-mobile '保留未清空的作业目录'
 	fi
 	rmdir "$root" || logger -t ty-mobile '挂载点仍占用'
 }
@@ -92,6 +128,9 @@ run() {
 	exec 8>/var/lock/ty-mobile.lock
 	flock -w 12 8 || { echo '上一个实例尚未退出' >&2; return 1; }
 	disk_check "$role"
+	bound_role=$role
+	volume=$(volume_id)
+	[ -n "$volume" ] || return 1
 	root=$(mktemp -d /tmp/run/ty-root.XXXXXX)
 	child='' loopdev='' spool=''
 	trap cleanup EXIT
@@ -105,12 +144,16 @@ run() {
 		touch "$root/dev/$dev"
 		/usr/bin/mount -o bind "/dev/$dev" "$root/dev/$dev"
 	done
-	/usr/libexec/ty-storage ready "$role"
+	same_volume || return 1
+	reclaim
+	same_volume || return 1
+	[ "$(df -Pk "$disk" | awk 'END{print $4}')" -ge 524288 ] || { echo '打印盘可用空间不足 512 MiB' >&2; return 1; }
 	spool=$(mktemp -d "$disk/.ty-print.XXXXXX")
-	mkdir "$spool/tmp"
-	chown 7:7 "$spool" "$spool/tmp"
-	/usr/bin/mount -o bind "$spool" "$root/jobs"
-	/usr/bin/mount -o bind "$spool/tmp" "$root/tmp"
+	mkdir "$spool/jobs" "$spool/jobs/tmp"
+	printf 'ty-mobile-v1:%s\n' "${spool##*/}" > "$spool/.ty-managed-v1"
+	chown 7:7 "$spool/jobs" "$spool/jobs/tmp"
+	/usr/bin/mount -o bind "$spool/jobs" "$root/jobs"
+	/usr/bin/mount -o bind "$spool/jobs/tmp" "$root/tmp"
 	set --
 	if [ "$e" != - ]; then set -- "$@" "epson=$e"; fi
 	if [ "$b" != - ]; then set -- "$@" "brother=$b"; fi
@@ -154,7 +197,10 @@ case "${1:-}" in
 	status)
 		set +u
 		. /lib/functions/network.sh
-		network_get_ipaddr addr lan
+		if ! network_get_ipaddr addr lan || [ -z "${addr:-}" ]; then
+			echo '局域网 IPv4 地址尚未就绪' >&2
+			exit 1
+		fi
 		curl --noproxy '*' -fsS --max-time 4 "http://$addr:8632/api/health"
 		echo "  http://$addr:8632/";;
 	*) usage;;
