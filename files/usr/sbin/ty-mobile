@@ -207,7 +207,40 @@ case "${1:-}" in
 			echo '局域网 IPv4 地址尚未就绪' >&2
 			exit 1
 		fi
-		curl --noproxy '*' -fsS --max-time 4 "http://$addr:8632/api/health"
-		echo "  http://$addr:8632/";;
+		body=''
+		tmp_status=$(mktemp /tmp/ty-mobile-status.XXXXXX)
+		code=$(curl --noproxy '*' -sS --max-time 4 -w '%{http_code}' -o "$tmp_status" "http://$addr:8632/api/health" 2>/dev/null) || code=000
+		if [ -f "$tmp_status" ]; then
+			body=$(cat "$tmp_status")
+			rm -f "$tmp_status"
+		fi
+		if [ "$code" = 200 ]; then
+			printf '%s  http://%s:8632/\n' "$body" "$addr"
+			exit 0
+		fi
+		if [ -n "$body" ]; then
+			printf '服务异常（HTTP %s）：%s  http://%s:8632/\n' "$code" "$body" "$addr" >&2
+		else
+			printf '未连接到手机打印服务（HTTP %s）：http://%s:8632/\n' "$code" "$addr" >&2
+		fi
+		echo "启用状态: $(uci -q get ty_mobile.main.enabled || echo unknown)" >&2
+		for m in epson brother; do
+			s=$(uci -q get "ty_mobile.main.$m") || s=-
+			if [ "$s" != - ] && [ -n "$s" ]; then
+				if [ -c "/dev/ty-printer$s" ]; then
+					echo "$m (槽位 $s): USB 设备在线" >&2
+				else
+					echo "$m (槽位 $s): USB 设备离线（缺少 /dev/ty-printer$s）" >&2
+				fi
+			fi
+		done
+		if command -v logread >/dev/null 2>&1; then
+			recent=$(logread 2>/dev/null | grep -E 'ty-mobile|ty-print|p910nd|usblp' | tail -n 5 || true)
+			if [ -n "$recent" ]; then
+				echo '--- 最近打印相关日志 ---' >&2
+				printf '%s\n' "$recent" >&2
+			fi
+		fi
+		exit 1;;
 	*) usage;;
 esac
