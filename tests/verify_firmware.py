@@ -48,6 +48,8 @@ def verify_root(read, listing):
             "Transmission 启动或重载校验失败")
     require(not re.search(r"squashfs-root/etc/nikki/(subscriptions|profiles)/.", listing),
             "镜像包含预置订阅或配置文件")
+    require("squashfs-root/www/iptv.m3u8" not in listing,
+            "镜像包含预置 IPTV 频道列表")
     pkgs = set(re.findall(rb"(?m)^P:([^\n]+)", read("lib/apk/db/installed")))
     needed = b"""kmod-loop losetup kmod-usb-storage kmod-usb-storage-uas block-mount kmod-fs-ntfs3 kmod-fs-ext4
         kmod-fs-exfat kmod-fs-vfat p910nd luci-app-p910nd printer-support kmod-usb-printer
