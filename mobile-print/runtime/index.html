@@ -16,14 +16,17 @@
 <p id="connection" role="status">正在获取打印队列…</p>
 <form>
 <fieldset id="devices"><legend>打印机</legend>
-<label><input type="radio" name="queue" value="brother" disabled><b>兄弟 DCP-7040</b><small>黑白</small></label>
-<label><input type="radio" name="queue" value="epson" disabled><b>爱普生 L1218</b><small>彩色 · 试验</small></label>
+<label><input type="radio" name="queue" value="brother" disabled><b>兄弟 DCP-7040</b><small>黑白</small><span class="badge" id="badge-brother">待检测</span></label>
+<p class="printer-alert" id="alert-brother" hidden></p>
+<label><input type="radio" name="queue" value="epson" disabled><b>爱普生 L1218</b><small>彩色 · 试验</small><span class="badge" id="badge-epson">待检测</span></label>
+<p class="printer-alert" id="alert-epson" hidden></p>
 </fieldset>
 <p id="warn" hidden>使用 ESC/P-R 兼容配置。首次使用请先试印一页。</p>
 <div class="file"><input id="file" type="file" accept="application/pdf,image/png,image/jpeg,.pdf,.jpg,.jpeg,.png" aria-label="选择 PDF 或图片"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V3m-5 5 5-5 5 5M4 14v6h16v-6"/></svg><strong id="name">选择 PDF 或图片</strong><small id="size">PDF、JPEG 或 PNG，最大 16 MiB</small></div>
 <div class="settings"><b>A4 · 单面</b><label for="copies">份数</label><select id="copies"><option>1</option><option>2</option><option>3</option></select></div>
 <button type="submit" id="print" disabled>提交打印</button>
 <p id="result" role="status" tabindex="-1">提交前请确认目标打印机已装纸。</p>
+<details id="diag" hidden><summary>查看设备报错详情</summary><pre id="diag-text"></pre></details>
 <button type="button" hidden id="cancel">取消本次任务</button>
 </form>
 <footer>仅限可信局域网使用。文档经本地打印服务处理。</footer>
