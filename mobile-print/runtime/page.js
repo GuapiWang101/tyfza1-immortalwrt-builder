@@ -39,9 +39,16 @@ function announce(id, msg, cls = '') {
   byId(id).textContent = msg;
   byId(id).className = cls;
 }
+function resetFile() {
+  valid = false;
+  mime = '';
+  byId('name').textContent = '选择 PDF 或图片';
+  byId('size').textContent = 'PDF、JPEG 或 PNG，最大 16 MiB';
+}
 function update() {
   byId('warn').hidden = selected()?.value !== 'epson';
   send.disabled = busy || !valid || !selected();
+  cancel.disabled = busy || !receipt;
 }
 async function queues() {
   refresh.disabled = true;
@@ -106,10 +113,10 @@ document.querySelector('form').onsubmit = async e => {
       cancel.hidden = !receipt;
       cancel.textContent = '取消任务 ' + job;
       file.value = '';
-      file.onchange();
+      resetFile();
       announce('result','已进入队列 ' + job + '，请在打印机确认出纸。','success');
     } else {
-      const errors = {403:'请用路由器局域网 IP 打开本页。',413:'文件超过 16 MiB。',415:'文件格式不支持。',507:'外置盘可用空间不足。'};
+      const errors = {400:'文件内容为空或请求无效。',403:'请用路由器局域网 IP 打开本页。',408:'上传超时，请重试。',413:'文件超过 16 MiB。',415:'文件格式不支持。',507:'外置盘可用空间不足。'};
       announce('result',errors[r.status] || '服务未确认提交，请先检查队列，避免重复打印。','error');
     }
   } catch {
