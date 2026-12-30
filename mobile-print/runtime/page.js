@@ -5,7 +5,128 @@ const file = byId('file'), send = byId('print'), refresh = byId('reload');
 const selected = () => choices.find(r => r.checked && !r.disabled);
 const cancel = byId('cancel');
 const diag = byId('diag'), diagText = byId('diag-text');
+const paperSize = byId('paper-size'), colorSel = byId('color'), qualitySel = byId('quality');
+const paperTypeSel = byId('paper-type'), fitCheck = byId('fit'), ecoCheck = byId('economode');
+const ecoWrap = byId('economode-wrap'), qualityWarn = byId('quality-warn'), optNote = byId('opt-note');
+const copiesSel = byId('copies');
 let busy = false, valid = false, mime = '', receipt = '', pollTimer = null, pollStopAt = 0;
+let printerOptions = {}, lastOptModel = '';
+
+function fillSelect(sel, choices, preferred, fallback) {
+  const list = Array.isArray(choices) ? choices : [];
+  while (sel.firstChild) sel.removeChild(sel.firstChild);
+  list.forEach(item => {
+    const opt = document.createElement('option');
+    opt.value = item.value;
+    opt.textContent = item.label;
+    sel.appendChild(opt);
+  });
+  const values = list.map(i => i.value);
+  if (preferred && values.includes(preferred)) sel.value = preferred;
+  else if (fallback && values.includes(fallback)) sel.value = fallback;
+  else if (values.length) sel.value = values[0];
+}
+
+function selectedLabel(sel) {
+  const opt = sel && sel.options && sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex] : null;
+  return opt ? opt.textContent : '';
+}
+
+function rebuildQuality(opts, preferred) {
+  const types = (opts.paper_type && opts.paper_type.choices) || [];
+  const typeEntry = types.find(t => t.value === paperTypeSel.value);
+  const allowed = typeEntry && Array.isArray(typeEntry.qualities) ? typeEntry.qualities : null;
+  const allQuals = (opts.quality && opts.quality.choices) || [];
+  const filtered = allowed ? allQuals.filter(q => allowed.includes(q.value)) : allQuals;
+  fillSelect(qualitySel, filtered, preferred, opts.quality && opts.quality.default);
+}
+
+function updateOptNote() {
+  const cur = selected();
+  const model = cur ? cur.value : '';
+  const opts = model ? printerOptions[model] : null;
+  const isHigh = (model === 'brother' && qualitySel.value === '1200dpi') ||
+                 (model === 'epson' && qualitySel.value === 'HIGH');
+  qualityWarn.hidden = !isHigh;
+  if (!model || !opts) {
+    optNote.textContent = '单面打印 · 参数随当前打印机自动匹配';
+    return;
+  }
+  const parts = [
+    '当前：' + (paperSize.value || 'A4'),
+    colorSel.value === 'color' ? '彩色' : '黑白',
+    selectedLabel(qualitySel),
+    selectedLabel(paperTypeSel),
+    fitCheck.checked ? '适应纸张' : '原尺寸',
+  ];
+  if (model === 'brother' && ecoCheck.checked) parts.push('省粉');
+  parts.push(copiesSel.value + ' 份');
+  optNote.textContent = parts.filter(Boolean).join(' · ');
+}
+
+function syncOptionControls() {
+  const cur = selected();
+  const model = cur ? cur.value : '';
+  const opts = model ? printerOptions[model] : null;
+  const hasOpts = !!opts;
+  paperSize.disabled = busy || !hasOpts;
+  qualitySel.disabled = busy || !hasOpts;
+  paperTypeSel.disabled = busy || !hasOpts;
+  fitCheck.disabled = busy || !hasOpts;
+  copiesSel.disabled = busy;
+  if (hasOpts) {
+    colorSel.disabled = busy || !!(opts.color && opts.color.locked);
+    const hasEco = !!opts.economode;
+    ecoWrap.hidden = !hasEco;
+    ecoCheck.disabled = busy || !hasEco;
+    if (!hasEco) ecoCheck.checked = false;
+  } else {
+    colorSel.disabled = true;
+    ecoWrap.hidden = true;
+    ecoCheck.disabled = true;
+  }
+  updateOptNote();
+}
+
+function syncOptions() {
+  const cur = selected();
+  const model = cur ? cur.value : '';
+  const opts = model ? printerOptions[model] : null;
+  if (!model || !opts) {
+    lastOptModel = '';
+    syncOptionControls();
+    return;
+  }
+  const sameModel = model === lastOptModel;
+  const prevSize = paperSize.value;
+  const prevColor = colorSel.value;
+  const prevType = paperTypeSel.value;
+  const prevQual = qualitySel.value;
+  fillSelect(paperSize, opts.paper_size && opts.paper_size.choices, prevSize, opts.paper_size && opts.paper_size.default);
+  fillSelect(colorSel, opts.color && opts.color.choices, sameModel ? prevColor : (opts.color && opts.color.default), opts.color && opts.color.default);
+  fillSelect(paperTypeSel, opts.paper_type && opts.paper_type.choices, prevType, opts.paper_type && opts.paper_type.default);
+  rebuildQuality(opts, sameModel ? prevQual : (opts.quality && opts.quality.default));
+  if (!sameModel) {
+    fitCheck.checked = opts.fit ? !!opts.fit.default : true;
+    ecoCheck.checked = opts.economode ? !!opts.economode.default : false;
+  }
+  lastOptModel = model;
+  syncOptionControls();
+}
+
+function buildPrintQuery(model) {
+  const opts = printerOptions[model];
+  if (!opts) return '';
+  const params = new URLSearchParams();
+  if (paperSize.value) params.set('paper_size', paperSize.value);
+  if (colorSel.value) params.set('color', colorSel.value);
+  if (qualitySel.value) params.set('quality', qualitySel.value);
+  if (paperTypeSel.value) params.set('paper_type', paperTypeSel.value);
+  params.set('fit', fitCheck.checked ? '1' : '0');
+  if (opts.economode) params.set('economode', ecoCheck.checked ? '1' : '0');
+  const qs = params.toString();
+  return qs ? '?' + qs : '';
+}
 
 function setDiag(lines, open = false) {
   const clean = (lines || []).filter(Boolean);
@@ -180,6 +301,7 @@ function resetFile() {
 
 function update() {
   byId('warn').hidden = selected()?.value !== 'epson';
+  syncOptionControls();
   send.disabled = busy || !valid || !selected();
   cancel.disabled = busy || !receipt;
 }
@@ -195,18 +317,25 @@ async function queues(keepDiag = false) {
     try { data = await response.json(); } catch {}
     if (!data) throw Error('offline');
     const available = Array.isArray(data.queues) ? data.queues : [];
-    const lines = renderPrinters(data.printers || {});
+    const printers = data.printers || {};
+    printerOptions = {};
+    Object.keys(printers).forEach(k => {
+      if (printers[k] && printers[k].options) printerOptions[k] = printers[k].options;
+    });
+    const lines = renderPrinters(printers);
     if (data.service_error) lines.unshift('服务状态: ' + data.service_error);
     if (!receipt && !keepDiag) setDiag(lines, !available.length && lines.length > 0);
     choices.forEach(r => { r.disabled = !available.includes(r.value); });
     const ready = choices.filter(r => !r.disabled);
     if (!ready.length) {
+      syncOptions();
       announce('connection', data.service_error || '当前无可用打印队列，请查看上方设备报错。', 'error');
       return;
     }
     if (!selected()) ready[0].checked = true;
-    const warnCount = Object.values(data.printers || {}).filter(p => p && p.severity === 'warn').length;
-    const errCount = Object.values(data.printers || {}).filter(p => p && p.severity === 'error').length;
+    syncOptions();
+    const warnCount = Object.values(printers).filter(p => p && p.severity === 'warn').length;
+    const errCount = Object.values(printers).filter(p => p && p.severity === 'error').length;
     if (errCount > 0) {
       announce('connection', ready.length + ' 个队列可用，另有 ' + errCount + ' 台设备异常，请留意提示。', 'warn');
     } else if (warnCount > 0) {
@@ -215,6 +344,8 @@ async function queues(keepDiag = false) {
       announce('connection', ready.length + ' 个队列可接收任务', 'success');
     }
   } catch {
+    printerOptions = {};
+    syncOptions();
     renderPrinters({});
     if (!keepDiag) setDiag([], false);
     announce('connection', '未连接到打印服务，请检查设备后刷新。', 'error');
@@ -247,30 +378,41 @@ file.onchange = async () => {
   update();
 };
 
-choices.forEach(r => { r.onchange = update; });
+choices.forEach(r => { r.onchange = () => { syncOptions(); update(); }; });
+paperTypeSel.onchange = () => {
+  const cur = selected();
+  const opts = cur ? printerOptions[cur.value] : null;
+  if (opts) rebuildQuality(opts, qualitySel.value);
+  updateOptNote();
+};
+[paperSize, colorSel, qualitySel, fitCheck, ecoCheck, copiesSel].forEach(el => {
+  el.onchange = updateOptNote;
+});
 refresh.onclick = () => queues(false);
 
 document.querySelector('form').onsubmit = async e => {
   e.preventDefault();
   if (send.disabled || busy) return;
-  const model = selected().value, f = file.files[0], copies = byId('copies');
+  const model = selected().value, f = file.files[0];
+  const qs = buildPrintQuery(model);
   busy = true;
   stopPoll();
-  [refresh,file,copies,byId('devices')].forEach(c => { c.disabled = true; });
+  [refresh, file, copiesSel, byId('devices'), paperSize, colorSel, qualitySel, paperTypeSel, fitCheck, ecoCheck].forEach(c => { c.disabled = true; });
   announce('result','正在提交，请勿重复操作…');
   update();
   try {
-    const r = await fetch('/api/print/' + model + '/' + copies.value, {
+    const r = await fetch('/api/print/' + model + '/' + copiesSel.value + qs, {
       method:'POST',headers:{'X-Print-Request':'local','Content-Type':mime},body:f
     });
     if (r.status === 202) {
-      const {job, receipt: issued} = await r.json();
+      const {job, receipt: issued, summary} = await r.json();
       receipt = issued || '';
       cancel.hidden = !receipt;
       cancel.textContent = '取消任务 ' + job;
       file.value = '';
       resetFile();
-      announce('result','已进入队列 ' + job + '，正在跟踪打印状态…','success');
+      const tail = summary ? '（' + summary + '）' : '';
+      announce('result','已进入队列 ' + job + tail + '，正在跟踪打印状态…','success');
       if (receipt) {
         pollStopAt = Date.now() + 300000;
         pollTimer = setTimeout(pollJob, 1500);
@@ -296,7 +438,7 @@ document.querySelector('form').onsubmit = async e => {
     announce('result','连接中断，任务结果未知。请先检查打印机再决定是否重试。','error');
   } finally {
     busy = false;
-    [refresh,file,copies,byId('devices')].forEach(c => { c.disabled = false; });
+    [refresh, file, byId('devices')].forEach(c => { c.disabled = false; });
     update();
   }
 };
