@@ -23,7 +23,23 @@
 </fieldset>
 <p id="warn" hidden>使用 ESC/P-R 兼容配置。首次使用请先试印一页。</p>
 <div class="file"><input id="file" type="file" accept="application/pdf,image/png,image/jpeg,.pdf,.jpg,.jpeg,.png" aria-label="选择 PDF 或图片"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V3m-5 5 5-5 5 5M4 14v6h16v-6"/></svg><strong id="name">选择 PDF 或图片</strong><small id="size">PDF、JPEG 或 PNG，最大 16 MiB</small></div>
-<div class="settings"><b>A4 · 单面</b><label for="copies">份数</label><select id="copies"><option>1</option><option>2</option><option>3</option></select></div>
+<fieldset id="print-opts" class="print-opts"><legend>打印设置</legend>
+<div class="opt-grid">
+<div class="opt-field"><label for="paper-size">纸张大小</label><select id="paper-size" disabled></select></div>
+<div class="opt-field"><label for="copies">份数</label><select id="copies"><option>1</option><option>2</option><option>3</option></select></div>
+<div class="opt-field"><label for="color">色彩模式</label><select id="color" disabled></select></div>
+<div class="opt-field"><label for="quality">打印质量</label><select id="quality" disabled></select></div>
+</div>
+<p id="quality-warn" class="opt-warn" hidden>高分辨率渲染耗时和内存占用较高；若复杂 PDF 报错，建议改回标准档位。</p>
+<details id="more-opts"><summary>更多兼容设置（纸张类型、缩放、省粉）</summary>
+<div class="opt-more">
+<div class="opt-field"><label for="paper-type">纸张类型</label><select id="paper-type" disabled></select></div>
+<label class="opt-check" for="fit"><input type="checkbox" id="fit" checked disabled><span>缩放以适应纸张（推荐）</span></label>
+<label class="opt-check" id="economode-wrap" for="economode" hidden><input type="checkbox" id="economode" disabled><span>激光省粉模式（Brother Economode）</span></label>
+</div>
+</details>
+<p class="opt-note" id="opt-note">单面打印 · 参数随当前打印机自动匹配</p>
+</fieldset>
 <button type="submit" id="print" disabled>提交打印</button>
 <p id="result" role="status" tabindex="-1">提交前请确认目标打印机已装纸。</p>
 <details id="diag" hidden><summary>查看设备报错详情</summary><pre id="diag-text"></pre></details>
