@@ -60,7 +60,7 @@ if [ -f "$IPTV" ]; then
     exit 1
   fi
 else
-  echo "::warning::files/www/iptv.m3u8 不存在，固件将不含 IPTV 列表"
+  echo "ℹ️ 未提供 files/www/iptv.m3u8，固件不含预置 IPTV 频道列表"
 fi
 
 echo "=========================================="
