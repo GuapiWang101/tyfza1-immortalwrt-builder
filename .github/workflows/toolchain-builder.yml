@@ -49,9 +49,9 @@ on:
           - 'false'
           - 'true'
 
-# 查 cache 列表需要 actions:read
+# 查 cache 列表及 force_rebuild=true 时清理同键旧缓存需要 actions:write
 permissions:
-  actions: read
+  actions: write
   contents: read
 
 env:
@@ -180,12 +180,9 @@ jobs:
 
     - name: 恢复工具链缓存
       id: restore
-      # ⚠ 必须在「编译工具链」之前。
-      #   原来这个步骤排在第 10 位（build 之后），等于编译时工作区里根本没有缓存，
-      #   每次都从零编 tools + toolchain（46 分钟），restore 只起到「给 save 垫底」的作用。
-      #
-      #   无条件恢复：命中就省时间；没命中 restore 也只是 no-op
-      #   （fail-on-cache-miss 默认 false）。
+      if: env.FORCE_REBUILD != 'true'
+      # ⚠ 必须在「编译工具链」之前；仅在非强制重编时恢复，
+      #   防止 force_rebuild=true 命中旧缓存并被戳记推后而空转跳过重编。
       uses: actions/cache/restore@v5
       with:
         # 与 openwrt-builder.yml 的 restore 逐项一致，否则固件构建永远命不中
@@ -265,6 +262,24 @@ jobs:
         compgen -G 'staging_dir/toolchain-*/stamp/.gcc_final_installed' >/dev/null
         gcc=(staging_dir/toolchain-*/bin/aarch64-*-gcc)
         "${gcc[0]}" -dumpmachine | grep -E '^aarch64-.*linux-musl'
+
+    - name: 清理同键旧缓存（仅强制重编）
+      if: success() && env.FORCE_REBUILD == 'true' && steps.tc.outputs.fingerprint != ''
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        set -euo pipefail
+        KEY="toolchain-v4-${{ steps.tc.outputs.fingerprint }}"
+        IDS=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+                -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/caches?key=${KEY}&per_page=100" \
+              | jq -r --arg k "$KEY" '.actions_caches[]? | select(.key == $k) | .id')
+        for id in $IDS; do
+          echo "删除旧缓存 id=${id} (key=${KEY})"
+          curl -fsSL -X DELETE -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/caches/${id}" >/dev/null
+        done
 
     - name: 保存工具链缓存
       id: save
