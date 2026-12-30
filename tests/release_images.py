@@ -63,7 +63,8 @@ def payload(data, nodes, path):
         if 'data-position' in node:
             start = int.from_bytes(node['data-position'], 'big')
         else:
-            start = int.from_bytes(data[4:8], 'big') + int.from_bytes(node['data-offset'], 'big')
+            aligned_total = (int.from_bytes(data[4:8], 'big') + 3) & ~3
+            start = aligned_total + int.from_bytes(node['data-offset'], 'big')
         check(start >= int.from_bytes(data[4:8], 'big') and start + length <= len(data), 'FIT 分区越界')
         block = data[start:start+length]
     hashes = set()
@@ -79,9 +80,14 @@ def payload(data, nodes, path):
     return block
 
 
-def kernel_bytes(compressed):
-    with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as stream:
-        raw = stream.read(256 * 1024 * 1024 + 1)
+def kernel_bytes(compressed, compression=b'gzip'):
+    if compression == b'gzip':
+        with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as stream:
+            raw = stream.read(256 * 1024 * 1024 + 1)
+    elif compression == b'none':
+        raw = compressed
+    else:
+        raise ValueError('未知内核压缩格式 ' + compression.decode(errors='replace'))
     check(1024 * 1024 <= len(raw) <= 256 * 1024 * 1024 and raw[56:60] == b'ARMd'
           and b'Linux version ' in raw[4096:], '无有效 ARM64 Linux 内核')
     return raw
@@ -96,7 +102,9 @@ def verify_fit(data, devices, recovery):
         check(nodes[path]['type'].rstrip(b'\0') == kind, 'FIT 分区类型不符')
         return payload(data, nodes, path)
 
-    kernel_bytes(part('kernel', b'kernel'))
+    kernel_path = '/images/' + config['kernel'].split(b'\0')[0].decode()
+    kernel_comp = nodes[kernel_path].get('compression', b'none\0').rstrip(b'\0')
+    kernel_bytes(part('kernel', b'kernel'), kernel_comp)
     dt = parse_fdt(part('fdt', b'flat_dt'))
     compatible = dt['']['compatible'].rstrip(b'\0').decode().split('\0')
     check(compatible[0] in devices, '设备树与目标机型不符')
@@ -134,6 +142,9 @@ def stage(folder, output, profile):
     meta = json.loads(checked('profiles.json'))
     profiles = meta['profiles']
     check(profile == 'all' or profile in profiles, '缺少指定机型')
+    if profile != 'all':
+        profiles = {profile: profiles[profile]}
+        meta['profiles'] = profiles
     if profile in (BOARD, 'all'):
         check(BOARD in profiles, '缺少 TYFZA1 2.5G')
     accepted = set()
@@ -141,8 +152,9 @@ def stage(folder, output, profile):
         keep = []
         for image in entry['images']:
             name = image['name']
-            recovery = name.endswith('-initramfs-recovery.itb')
-            check(recovery or name.endswith('-sysupgrade.itb'), '未支持的镜像类型 ' + name)
+            recovery = image.get('type') == 'kernel' or name.endswith('-initramfs-recovery.itb')
+            check(recovery or (image.get('type') == 'sysupgrade' and name.endswith('.itb')),
+                  '未支持的镜像类型 ' + name)
             try:
                 data = checked(name)
                 check(image['size'] == len(data) and image['sha256'] == sums[name], '镜像清单不一致')
