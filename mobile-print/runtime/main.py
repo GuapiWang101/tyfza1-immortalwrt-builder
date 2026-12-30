@@ -107,17 +107,21 @@ class Handler(BaseHTTPRequestHandler):
         # 仅接受当前浏览器持有的随机凭据。任务编号及 CUPS 身份均取自服务端。
         ticket = self.headers.get('X-Print-Receipt', '')
         record = self.server.receipts.get(ticket)
-        if not record or record[0] < time.monotonic():
+        if not record:
+            return self.reply(403, {})
+        if record[0] < time.monotonic():
+            self.server.receipts.pop(ticket, None)
             return self.reply(403, {})
         _, owner, job = record
         try:
             subprocess.run(['cancel', '-h', CUPS, '-U', owner, job], check=True,
                            timeout=5, capture_output=True, stdin=subprocess.DEVNULL)
         except subprocess.CalledProcessError:
+            self.server.receipts.pop(ticket, None)
             return self.reply(409, {})
         except (OSError, subprocess.TimeoutExpired):
             return self.reply(503, {})
-        del self.server.receipts[ticket]
+        self.server.receipts.pop(ticket, None)
         return self.reply(200, {'job': job})
 
     def do_POST(self):
@@ -130,13 +134,19 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404, {})
         if self.headers.get('Transfer-Encoding') or len(self.headers.get_all('Content-Length', [])) != 1:
             return self.reply(400, {})
-        length = self.headers['Content-Length']
-        if not re.fullmatch(r'[1-9][0-9]{0,7}', length) or int(length) > LIMIT:
+        length = self.headers['Content-Length'].strip()
+        if not re.fullmatch(r'[0-9]+', length):
+            return self.reply(400, {})
+        size = int(length)
+        if size == 0:
+            return self.reply(400, {})
+        if size > LIMIT:
             return self.reply(413, {})
         declared = self.headers.get_content_type() if self.headers.get('Content-Type') else None
         if len(self.headers.get_all('Content-Type', [])) > 1:
             return self.reply(400, {})
-        prefix = self.rfile.read(min(8, int(length)))
+        deadline = time.monotonic() + 30
+        prefix = self.rfile.read(min(8, size))
         mime = document_type(declared, prefix)
         if not mime:
             return self.reply(415, {})
@@ -147,8 +157,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(503, {})
             with tempfile.NamedTemporaryFile(dir=JOBS) as spool:
                 spool.write(prefix)
-                remaining = int(length) - len(prefix)
+                remaining = size - len(prefix)
                 while remaining:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        return self.reply(408, {})
+                    self.connection.settimeout(min(15.0, left))
                     part = self.rfile.read(min(65536, remaining))
                     if not part:
                         return self.reply(400, {})
@@ -174,6 +188,8 @@ class Handler(BaseHTTPRequestHandler):
                 ticket = uuid.uuid4().hex
                 tickets[ticket] = (now + 300, owner, ident[0])
                 return self.reply(202, {'job': ident[0], 'receipt': ticket})
+        except TimeoutError:
+            return self.reply(408, {})
         except (subprocess.SubprocessError, OSError) as error:
             print('打印提交异常', type(error).__name__, file=sys.stderr)
             return self.reply(503, {})
