@@ -5,7 +5,7 @@
 # Description: RTL9617C OpenWrt DIY script part 2（在 .config 加载之后运行，cwd = openwrt 根目录）
 #
 #   1) 时区 Asia/Shanghai (CST-8)
-#   2) 校验 files/www/iptv.m3u8 是否被带入（只校验，不生成）
+#   2) 移除预置 files/www/iptv.m3u8（防止上游源码带入第三方频道列表）
 #
 #   3) 在创建任何下载目录前校验挂载、下载账户和访问范围。
 #   - 不改默认 LAN 地址（上游 192.168.1.1）
@@ -44,23 +44,21 @@ print("已设置首次启动默认时区 Asia/Shanghai")
 PYZONE
 
 # ---------------------------------------------------------
-# 2. 校验 IPTV 列表已随 files/ 带入
-#    workflow 已将自定义文件合并到上游的 files/ 目录，OpenWrt 构建系统会把
-#    files/ 的内容原样覆盖进 rootfs。这里只做存在性与内容校验，出问题早报错。
-#    → 最终固件里的路径：/www/iptv.m3u8
-#    → 访问地址：http://192.168.1.1/iptv.m3u8
+# 2. 移除预置 IPTV 列表（上游源码 crysister/rtl9617c-immortalwrt 自带
+#    files/www/iptv.m3u8，workflow 合并 files/ 时会保留上游独有文件）
 # ---------------------------------------------------------
 IPTV="files/www/iptv.m3u8"
 
-if [ -f "$IPTV" ]; then
-  if head -n 1 "$IPTV" | grep -q '^#EXTM3U'; then
-    echo "✅ IPTV 列表已带入: /www/iptv.m3u8 ($(grep -c '^#EXTINF' "$IPTV") 个频道, $(wc -c < "$IPTV") 字节)"
-  else
-    echo "::error::$IPTV 首行不是 #EXTM3U，文件可能损坏"
-    exit 1
-  fi
+if [ -e "${IPTV}" ] || [ -L "${IPTV}" ]; then
+  rm -f -- "${IPTV}"
+  rmdir files/www 2>/dev/null || true
+  echo "ℹ️ 已移除预置 ${IPTV}（固件不含预置 IPTV 频道列表）"
 else
-  echo "ℹ️ 未提供 files/www/iptv.m3u8，固件不含预置 IPTV 频道列表"
+  echo "ℹ️ 未提供 ${IPTV}，固件不含预置 IPTV 频道列表"
+fi
+if [ -e "${IPTV}" ] || [ -L "${IPTV}" ]; then
+  echo "::error::无法移除预置 ${IPTV}"
+  exit 1
 fi
 
 echo "=========================================="
