@@ -104,10 +104,13 @@ cleanup() {
 		kill -TERM "$child" || logger -t ty-mobile '进程已退出'
 		wait "$child" || logger -t ty-mobile '服务异常终止'
 	fi
+	if mountpoint -q "$root/tmp"; then
+		/usr/bin/umount -l "$root/tmp" || logger -t ty-mobile '卸载失败 tmp'
+	fi
 	if [ -n "$spool" ] && same_volume && managed "$spool"; then
 		clear_jobs || logger -t ty-mobile '临时作业待下次挂载回收'
 	fi
-	for p in tmp jobs dev/zero dev/urandom dev/random dev/null dev .; do
+	for p in jobs dev/zero dev/urandom dev/random dev/null dev .; do
 		if mountpoint -q "$root/$p"; then
 			/usr/bin/umount -l "$root/$p" || logger -t ty-mobile "卸载失败 $p"
 		fi
@@ -126,7 +129,7 @@ run() {
 	printf '%s\n' "$addr" | awk -F. 'NF!=4 {exit 1} {for(i=1;i<=4;i++) if ($i !~ /^[0-9]+$/ || $i>255) exit 1}' || usage
 	umask 077
 	exec 8>/var/lock/ty-mobile.lock
-	flock -w 12 8 || { echo '上一个实例尚未退出' >&2; return 1; }
+	flock -w 22 8 || { echo '上一个实例尚未退出' >&2; return 1; }
 	disk_check "$role"
 	bound_role=$role
 	volume=$(volume_id)
@@ -181,6 +184,9 @@ case "${1:-}" in
 		[ "$#" -eq 4 ] || usage
 		settings "$2" "$3" "$4"
 		disk_check "$2"
+		if [ "$(df -Pk "$disk" | awk 'END{print $4}')" -lt 524288 ]; then
+			echo '警告：打印盘当前可用空间不足 512 MiB，若无待回收临时目录则服务将无法启动。' >&2
+		fi
 		digest=$(sha256sum "$image")
 		[ "${digest%% *}" = "$(cat /etc/ty-mobile.sha256)" ] || { echo '打印包校验未通过' >&2; exit 1; }
 		uci set "ty_mobile.main.disk=$2"
