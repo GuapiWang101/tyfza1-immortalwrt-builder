@@ -17,6 +17,7 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parent
 JOBS = Path('/jobs')
@@ -26,6 +27,207 @@ MODELS = {'brother': 'Brother DCP-7040', 'epson': 'Epson L1218 (ESC-P-R test)'}
 FORMATS = {'application/pdf': b'%PDF-', 'image/jpeg': b'\xff\xd8\xff',
            'image/png': b'\x89PNG\r\n\x1a\n'}
 LIMIT = 16 * 1024 * 1024
+
+# 严格对应真实 brother.ppd (brlaser) 与 epson.ppd (Epson L3250 ESC/P-R) 的支持选项
+BROTHER_PAGE_SIZES = [
+    ('A4', 'A4 (210×297 mm)'),
+    ('A5', 'A5 (148×210 mm)'),
+    ('A6', 'A6 (105×148 mm)'),
+    ('B5', 'JIS B5 (182×257 mm)'),
+    ('B6', 'JIS B6 (128×182 mm)'),
+    ('Letter', 'US Letter'),
+    ('Legal', 'US Legal'),
+    ('Executive', 'Executive'),
+    ('EnvDL', '信封 DL'),
+    ('EnvC5', '信封 C5'),
+    ('EnvMonarch', '信封 Monarch'),
+]
+BROTHER_PAPER_TYPES = [
+    ('PLAIN', '普通纸'),
+    ('THIN', '薄纸'),
+    ('THICK', '厚纸'),
+    ('THICKER', '特厚纸'),
+    ('BOND', '证券/硬纸'),
+    ('TRANS', '透明胶片'),
+    ('ENV', '信封'),
+    ('ENV-THICK', '厚信封'),
+    ('ENV-THIN', '薄信封'),
+]
+BROTHER_QUALITIES = [
+    ('300dpi', '草稿 · 300 DPI'),
+    ('600dpi', '标准 · 600 DPI'),
+    ('1200dpi', '高清 · 1200HQ'),
+]
+
+EPSON_PAGE_SIZES = [
+    ('A4', 'A4 (210×297 mm)'),
+    ('A5', 'A5 (148×210 mm)'),
+    ('A6', 'A6 (105×148 mm)'),
+    ('B5', 'JIS B5 (182×257 mm)'),
+    ('B6', 'JIS B6 (128×182 mm)'),
+    ('16K', '16K (195×270 mm)'),
+    ('Letter', 'US Letter'),
+    ('Legal', 'US Legal'),
+    ('4X6FULL', '4×6 寸相片 (10×15 cm)'),
+    ('T4X6FULL', '4×6 寸无边距'),
+    ('2L', '5×7 寸相片 (13×18 cm)'),
+    ('L', '3.5×5 寸相片 (9×13 cm)'),
+    ('TL', '3.5×5 寸无边距'),
+    ('8x10', '8×10 寸相片 (20×25 cm)'),
+    ('INDEX5', '5×8 寸索引卡'),
+    ('4X7', '4×7.11 寸 (16:9)'),
+    ('T4X7', '4×7.11 寸无边距'),
+    ('Postcard', '明信片 (100×148 mm)'),
+    ('TPostcard', '明信片无边距'),
+    ('ENV10', '信封 #10'),
+    ('EnvDL', '信封 DL'),
+    ('ENVC6', '信封 C6'),
+]
+EPSON_PAPER_TYPES = [
+    ('PLAIN', '普通纸', ('NORMAL', 'HIGH')),
+    ('SFINE', '高质量喷墨纸', ('NORMAL', 'HIGH')),
+    ('PMMATT', '哑光/粗面纸', ('NORMAL', 'HIGH')),
+    ('PMPHOTO', '高级光泽相片纸', ('DRAFT', 'NORMAL', 'HIGH')),
+    ('LCPP', '光泽相片纸', ('DRAFT', 'NORMAL', 'HIGH')),
+    ('PSGLOS', '半光泽相片纸', ('DRAFT', 'NORMAL', 'HIGH')),
+    ('PLATINA', '超光泽相片纸', ('NORMAL', 'HIGH')),
+    ('ENV', '信封', ('NORMAL', 'HIGH')),
+]
+EPSON_QUALITIES = [
+    ('DRAFT', '草稿/快速'),
+    ('NORMAL', '标准'),
+    ('HIGH', '高质量'),
+]
+
+PRINT_OPTIONS = {
+    'brother': {
+        'color': {
+            'default': 'mono',
+            'locked': True,
+            'choices': [{'value': 'mono', 'label': '黑白（设备仅支持黑白）'}],
+        },
+        'quality': {
+            'default': '600dpi',
+            'choices': [{'value': v, 'label': l} for v, l in BROTHER_QUALITIES],
+        },
+        'paper_size': {
+            'default': 'A4',
+            'choices': [{'value': v, 'label': l} for v, l in BROTHER_PAGE_SIZES],
+        },
+        'paper_type': {
+            'default': 'PLAIN',
+            'choices': [{'value': v, 'label': l, 'qualities': ['300dpi', '600dpi', '1200dpi']} for v, l in BROTHER_PAPER_TYPES],
+        },
+        'fit': {'default': True},
+        'economode': {'default': False},
+    },
+    'epson': {
+        'color': {
+            'default': 'color',
+            'locked': False,
+            'choices': [
+                {'value': 'color', 'label': '彩色'},
+                {'value': 'mono', 'label': '黑白灰度'},
+            ],
+        },
+        'quality': {
+            'default': 'NORMAL',
+            'choices': [{'value': v, 'label': l} for v, l in EPSON_QUALITIES],
+        },
+        'paper_size': {
+            'default': 'A4',
+            'choices': [{'value': v, 'label': l} for v, l in EPSON_PAGE_SIZES],
+        },
+        'paper_type': {
+            'default': 'PLAIN',
+            'choices': [{'value': v, 'label': l, 'qualities': list(qs)} for v, l, qs in EPSON_PAPER_TYPES],
+        },
+        'fit': {'default': True},
+        'economode': None,
+    },
+}
+
+_BROTHER_SIZE_MAP = dict(BROTHER_PAGE_SIZES)
+_BROTHER_TYPE_MAP = dict(BROTHER_PAPER_TYPES)
+_BROTHER_QUAL_MAP = dict(BROTHER_QUALITIES)
+_EPSON_SIZE_MAP = dict(EPSON_PAGE_SIZES)
+_EPSON_TYPE_MAP = {v: (l, set(qs)) for v, l, qs in EPSON_PAPER_TYPES}
+_EPSON_QUAL_MAP = dict(EPSON_QUALITIES)
+
+
+def resolve_print_options(model, raw_query=''):
+    """白名单解析并校验打印参数，返回 (lp_args, summary_text)。非法参数抛 ValueError。"""
+    if model not in PRINT_OPTIONS:
+        raise ValueError('未知打印队列')
+    parsed = parse_qs(raw_query, keep_blank_values=True, strict_parsing=False)
+    allowed_keys = {'paper_size', 'color', 'quality', 'paper_type', 'fit', 'economode'}
+    extra = set(parsed) - allowed_keys
+    if extra:
+        raise ValueError('包含不支持的打印参数')
+    for k, vals in parsed.items():
+        if len(vals) != 1:
+            raise ValueError('打印参数重复')
+
+    def pick(name, default):
+        return parsed[name][0] if name in parsed else default
+
+    def pick_bool(name, default):
+        if name not in parsed:
+            return default
+        val = parsed[name][0].lower()
+        if val in ('1', 'true', 'yes', 'on'):
+            return True
+        if val in ('0', 'false', 'no', 'off'):
+            return False
+        raise ValueError(f'参数 {name} 取值无效')
+
+    fit = pick_bool('fit', True)
+    opts = []
+    if model == 'brother':
+        paper_size = pick('paper_size', 'A4')
+        color = pick('color', 'mono')
+        quality = pick('quality', '600dpi')
+        paper_type = pick('paper_type', 'PLAIN')
+        economode = pick_bool('economode', False)
+        if color != 'mono':
+            raise ValueError('兄弟 DCP-7040 仅支持黑白打印')
+        if paper_size not in _BROTHER_SIZE_MAP:
+            raise ValueError('不支持的纸张大小')
+        if quality not in _BROTHER_QUAL_MAP:
+            raise ValueError('不支持的打印质量')
+        if paper_type not in _BROTHER_TYPE_MAP:
+            raise ValueError('不支持的纸张类型')
+        opts.extend(['-o', f'PageSize={paper_size}', '-o', f'Resolution={quality}',
+                     '-o', f'MediaType={paper_type}',
+                     '-o', f'brlaserEconomode={"True" if economode else "False"}'])
+        summary = f"{paper_size} · 黑白 · {_BROTHER_QUAL_MAP[quality]} · {_BROTHER_TYPE_MAP[paper_type]}"
+        if economode:
+            summary += ' · 省粉'
+    else:
+        if 'economode' in parsed:
+            raise ValueError('爱普生 L1218 不支持激光省粉模式')
+        paper_size = pick('paper_size', 'A4')
+        color = pick('color', 'color')
+        quality = pick('quality', 'NORMAL')
+        paper_type = pick('paper_type', 'PLAIN')
+        if color not in ('color', 'mono'):
+            raise ValueError('不支持的色彩模式')
+        if paper_size not in _EPSON_SIZE_MAP:
+            raise ValueError('不支持的纸张大小')
+        if paper_type not in _EPSON_TYPE_MAP:
+            raise ValueError('不支持的纸张类型')
+        type_label, allowed_quals = _EPSON_TYPE_MAP[paper_type]
+        if quality not in allowed_quals:
+            raise ValueError(f'{type_label}不支持所选打印质量档位')
+        ink = 'COLOR' if color == 'color' else 'MONO'
+        opts.extend(['-o', f'PageSize={paper_size}', '-o', f'Ink={ink}',
+                     '-o', f'MediaType={paper_type}_{quality}'])
+        summary = f"{paper_size} · {'彩色' if color == 'color' else '黑白'} · {_EPSON_QUAL_MAP[quality]} · {type_label}"
+    if fit:
+        opts.extend(['-o', 'fit-to-page'])
+    else:
+        summary += ' · 原尺寸'
+    return opts, summary
 
 PRINTER_STATES = {3: 'idle', 4: 'printing', 5: 'stopped'}
 JOB_STATES = {
@@ -486,6 +688,7 @@ def _build_printer_health(key, slot, ipp_attrs, logwatch=None, tcp_path='/proc/n
         'cups_message': cups_msg,
         'last_error': last_error,
         'error_age_s': error_age,
+        'options': PRINT_OPTIONS.get(key),
     }
 
 
@@ -529,6 +732,7 @@ def collect_health(queues, logwatch=None, tcp_path='/proc/net/tcp'):
                 'cups_message': sanitize_detail(str(err), 80),
                 'last_error': (log_entry['zh'] + (f"（{log_entry['detail']}）" if log_entry['detail'] else '')) if log_entry else None,
                 'error_age_s': log_entry['age_s'] if log_entry else None,
+                'options': PRINT_OPTIONS.get(key),
             }
     global_err = logwatch.recent_global() if logwatch else None
     service_error = None
@@ -729,7 +933,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.allowed():
             return self.reply(403, {})
-        if self.path == '/api/health':
+        route = urlsplit(self.path).path
+        if route == '/api/health':
             logwatch = getattr(self.server, 'logwatch', None)
             ready, printers, service_error = collect_health(self.server.queues, logwatch=logwatch)
             return self.reply(200 if ready else 503, {
@@ -737,13 +942,13 @@ class Handler(BaseHTTPRequestHandler):
                 'printers': printers,
                 'service_error': service_error,
             })
-        if self.path == '/api/job':
+        if route == '/api/job':
             return self.job_status()
         mime = {'/': 'text/html; charset=utf-8', '/page.js': 'text/javascript; charset=utf-8',
-                '/style.css': 'text/css', '/tokens.css': 'text/css'}.get(self.path)
+                '/style.css': 'text/css', '/tokens.css': 'text/css'}.get(route)
         if not mime:
             return self.reply(404, {})
-        return self.reply(200, (ROOT / (self.path[1:] or 'index.html')).read_bytes(), mime)
+        return self.reply(200, (ROOT / (route[1:] or 'index.html')).read_bytes(), mime)
 
     def cancel(self):
         # 仅接受当前浏览器持有的随机凭据。任务编号及 CUPS 身份均取自服务端。
@@ -776,11 +981,17 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.allowed() or self.headers.get('X-Print-Request') != 'local':
             return self.reply(403, {})
-        if self.path == '/api/cancel':
+        parsed_url = urlsplit(self.path)
+        route = parsed_url.path
+        if route == '/api/cancel':
             return self.cancel()
-        match = re.fullmatch(r'/api/print/(brother|epson)/([1-3])', self.path)
+        match = re.fullmatch(r'/api/print/(brother|epson)/([1-3])', route)
         if not match or match[1] not in self.server.queues:
             return self.reply(404, {})
+        try:
+            lp_opts, opts_summary = resolve_print_options(match[1], parsed_url.query)
+        except ValueError as opt_err:
+            return self.reply(400, {'error': str(opt_err)})
         if self.headers.get('Transfer-Encoding') or len(self.headers.get_all('Content-Length', [])) != 1:
             return self.reply(400, {})
         length = self.headers['Content-Length'].strip()
@@ -828,12 +1039,12 @@ class Handler(BaseHTTPRequestHandler):
                 # 网页任务不能共享系统账户 lp 作为取消身份。
                 owner = 'web-' + uuid.uuid4().hex
                 job = subprocess.run(['lp', '-h', CUPS, '-U', owner, '-d', match[1], '-n', match[2],
-                                      '-t', 'Mobile', '-o', 'media=A4', '-o', 'fit-to-page',
+                                      '-t', 'Mobile', *lp_opts,
                                       '-o', 'document-format=' + mime, spool.name],
                                      timeout=30, check=True, capture_output=True, text=True)
                 ident = re.search(r'\b(brother|epson)-([0-9]+)\b', job.stdout)
                 if not ident:
-                    return self.reply(202, {'job': ''})
+                    return self.reply(202, {'job': '', 'summary': opts_summary})
                 job_name, queue_name, job_id = ident[0], ident[1], int(ident[2])
                 if logwatch:
                     logwatch.register_job(job_id, queue_name)
@@ -853,7 +1064,7 @@ class Handler(BaseHTTPRequestHandler):
                     'job_id': job_id,
                     'terminal': None,
                 }
-                return self.reply(202, {'job': job_name, 'receipt': ticket})
+                return self.reply(202, {'job': job_name, 'receipt': ticket, 'summary': opts_summary})
         except TimeoutError:
             return self.reply(408, {})
         except subprocess.CalledProcessError as error:
