@@ -1,0 +1,120 @@
+name: Mobile Print Package Builder
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-mobile-print:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU (arm64)
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Install squashfs-tools and shasum
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends squashfs-tools libdigest-sha-perl
+
+      - name: Run Python unit tests
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          python3 -B -m unittest discover -s tests -v
+
+      - name: Build ARM64 ty-mobile.sqfs
+        run: |
+          OUT="$RUNNER_TEMP/ty-mobile-out"
+          mkdir -p "$OUT"
+          bash mobile-print/pack.sh "$OUT/ty-mobile.sqfs"
+          (cd "$OUT" && sha256sum ty-mobile.sqfs > ty-mobile.sqfs.sha256)
+          cp files/etc/ty-mobile.sha256 "$OUT/ty-mobile.sha256.expected"
+          unsquashfs -cat "$OUT/ty-mobile.sqfs" opt/print/versions.txt > "$OUT/mobile-package-versions.txt"
+          ls -lh "$OUT"
+          cat "$OUT/ty-mobile.sqfs.sha256"
+
+      - name: Smoke test ARM64 container (offline)
+        run: |
+          set -euo pipefail
+          docker run -d --platform linux/arm64 --network none --read-only \
+            --tmpfs /jobs:uid=7,gid=7,mode=700 --tmpfs /tmp \
+            --name ty-check ty-mobile:local 127.0.0.2 brother=1 epson=0
+          trap 'docker logs ty-check || true; docker rm -f ty-check >/dev/null 2>&1 || true' EXIT
+
+          # 等待 cupsd 与 HTTP 服务启动，并实证端口未监听时返回 503 + port_down
+          docker exec ty-check python3 -c '
+          import http.client, json, time
+          for i in range(40):
+              try:
+                  c = http.client.HTTPConnection("127.0.0.2", 8632, timeout=3)
+                  c.request("GET", "/api/health")
+                  r = c.getresponse()
+                  body = json.loads(r.read().decode("utf-8"))
+                  c.close()
+                  if body.get("printers", {}).get("brother", {}).get("link") == "port_down":
+                      assert r.status == 503, r.status
+                      assert body["queues"] == []
+                      print("OK: port_down 503 verified:", json.dumps(body, ensure_ascii=False))
+                      break
+              except Exception:
+                  pass
+              time.sleep(0.5)
+          else:
+              raise SystemExit("health endpoint did not report port_down")
+          '
+
+          # 实证未授权查询 /api/job 被拒，且断链状态下提交直接返回 503 + 中文 error
+          docker exec ty-check python3 -c '
+          import http.client, json
+          c = http.client.HTTPConnection("127.0.0.2", 8632, timeout=5)
+          c.request("GET", "/api/job")
+          r = c.getresponse()
+          r.read()
+          assert r.status == 403, r.status
+          c.request("POST", "/api/print/brother/1", b"%PDF-1.4\n", {"Content-Type": "application/pdf", "X-Print-Request": "local"})
+          r = c.getresponse()
+          body = json.loads(r.read().decode("utf-8"))
+          assert r.status == 503 and "9101" in body.get("error", ""), (r.status, body)
+          print("OK: preflight port_down rejection:", body)
+          c.close()
+          '
+
+          # 启动临时 9100/9101 监听确认 /api/health 返回 200，然后退出监听再跑官方 smoke.py
+          docker exec ty-check python3 -c '
+          import http.client, json, socket
+          s0 = socket.socket(); s0.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s0.bind(("127.0.0.1", 9100)); s0.listen(1)
+          s1 = socket.socket(); s1.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s1.bind(("127.0.0.1", 9101)); s1.listen(1)
+          try:
+              c = http.client.HTTPConnection("127.0.0.2", 8632, timeout=5)
+              c.request("GET", "/api/health")
+              r = c.getresponse()
+              body = json.loads(r.read().decode("utf-8"))
+              c.close()
+              assert r.status == 200 and sorted(body["queues"]) == ["brother", "epson"], (r.status, body)
+              print("OK: online 200 verified:", json.dumps(body, ensure_ascii=False))
+          finally:
+              s0.close(); s1.close()
+          '
+
+          # 运行完整官方 smoke.py（中文字形、取消权限、PDF/JPEG/PNG/PWG/URF 渲染输出）
+          docker exec -i -e HOME=/tmp ty-check python3 - < mobile-print/smoke.py
+
+      - name: Upload ty-mobile artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ty-mobile-arm64
+          path: |
+            ${{ runner.temp }}/ty-mobile-out/ty-mobile.sqfs
+            ${{ runner.temp }}/ty-mobile-out/ty-mobile.sqfs.sha256
+            ${{ runner.temp }}/ty-mobile-out/ty-mobile.sha256.expected
+            ${{ runner.temp }}/ty-mobile-out/mobile-package-versions.txt
+          retention-days: 14
