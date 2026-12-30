@@ -4,7 +4,127 @@ const choices = [...document.querySelectorAll('input[name=queue]')];
 const file = byId('file'), send = byId('print'), refresh = byId('reload');
 const selected = () => choices.find(r => r.checked && !r.disabled);
 const cancel = byId('cancel');
-let busy = false, valid = false, mime = '', receipt = '';
+const diag = byId('diag'), diagText = byId('diag-text');
+let busy = false, valid = false, mime = '', receipt = '', pollTimer = null, pollStopAt = 0;
+
+function setDiag(lines, open = false) {
+  const clean = (lines || []).filter(Boolean);
+  if (!clean.length) {
+    diag.hidden = true;
+    diag.open = false;
+    diagText.textContent = '';
+    return;
+  }
+  diagText.textContent = clean.join('\n');
+  diag.hidden = false;
+  if (open) diag.open = true;
+}
+
+function stopPoll() {
+  if (pollTimer !== null) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function renderPrinters(printers) {
+  const detailLines = [];
+  choices.forEach(r => {
+    const info = printers && printers[r.value];
+    const badge = byId('badge-' + r.value);
+    const alert = byId('alert-' + r.value);
+    if (!info) {
+      if (badge) { badge.textContent = '未接入'; badge.className = 'badge'; }
+      if (alert) { alert.hidden = true; alert.textContent = ''; alert.className = 'printer-alert'; }
+      return;
+    }
+    const sev = info.severity === 'error' ? 'error' : (info.severity === 'warn' ? 'warn' : 'ok');
+    if (badge) {
+      badge.textContent = info.summary || (sev === 'ok' ? '就绪' : '异常');
+      badge.className = 'badge ' + sev;
+    }
+    const hasAlert = sev !== 'ok' || info.last_error || info.state === 'offline' || info.state === 'stopped';
+    if (alert) {
+      if (hasAlert) {
+        alert.textContent = info.message || info.last_error || '设备存在异常';
+        alert.className = 'printer-alert ' + (sev === 'error' ? 'error' : 'warn');
+        alert.hidden = false;
+      } else {
+        alert.hidden = true;
+        alert.textContent = '';
+        alert.className = 'printer-alert';
+      }
+    }
+    if (hasAlert) {
+      const parts = ['[' + (info.name || r.value) + '] ' + (info.summary || info.state)];
+      if (info.reasons && info.reasons.length) parts.push('原因码: ' + info.reasons.join(', '));
+      if (info.link && info.link !== 'unknown') parts.push('端口链路: ' + info.link);
+      if (info.cups_message) parts.push('服务消息: ' + info.cups_message);
+      if (info.last_error) parts.push('近期报错: ' + info.last_error + (info.error_age_s != null ? ' (' + info.error_age_s + 's前)' : ''));
+      detailLines.push(parts.join(' · '));
+    }
+  });
+  return detailLines;
+}
+
+function showJobPayload(data) {
+  const cls = data.done
+    ? (data.state === 'completed' ? (data.severity === 'warn' ? 'warn' : 'success') : 'error')
+    : (data.severity === 'error' ? 'error' : (data.severity === 'warn' ? 'warn' : ''));
+  announce('result', data.message || '任务状态已更新。', cls);
+  const lines = [];
+  if (data.severity === 'error' || data.severity === 'warn' || data.state === 'aborted' || data.state === 'stopped' || data.last_error) {
+    lines.push('[' + (data.job || '任务') + '] ' + (data.state || 'unknown'));
+    if (data.reasons && data.reasons.length) lines.push('任务原因码: ' + data.reasons.join(', '));
+    if (data.cups_message) lines.push('服务消息: ' + data.cups_message);
+    if (data.last_error) lines.push('近期报错: ' + data.last_error);
+    if (data.printer_reasons && data.printer_reasons.length) lines.push('设备原因码: ' + data.printer_reasons.join(', '));
+    setDiag(lines, data.severity === 'error' || data.state === 'aborted' || data.state === 'stopped');
+  }
+  if (data.done) {
+    stopPoll();
+    receipt = '';
+    cancel.hidden = true;
+    update();
+    if (data.state === 'aborted' || data.printer_state === 'stopped' || data.printer_state === 'offline') {
+      queues(true);
+    }
+  }
+}
+
+async function pollJob() {
+  stopPoll();
+  if (!receipt || Date.now() > pollStopAt) return;
+  if (document.hidden) {
+    pollTimer = setTimeout(pollJob, 4000);
+    return;
+  }
+  try {
+    const r = await fetch('/api/job', {
+      cache: 'no-store',
+      headers: {'X-Print-Receipt': receipt}
+    });
+    if (r.status === 403 || r.status === 404) {
+      stopPoll();
+      return;
+    }
+    if (r.ok) {
+      const data = await r.json();
+      showJobPayload(data);
+      if (data.done) return;
+    }
+  } catch {
+    // 瞬时网络抖动允许继续下一次查询
+  }
+  if (receipt && Date.now() < pollStopAt) {
+    pollTimer = setTimeout(pollJob, 2500);
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && receipt && Date.now() < pollStopAt) pollJob();
+});
+
 cancel.onclick = async () => {
   if (busy || !receipt) return;
   busy = cancel.disabled = true;
@@ -13,9 +133,18 @@ cancel.onclick = async () => {
     const r = await fetch('/api/cancel', {method:'POST', headers:{
       'X-Print-Request':'local', 'X-Print-Receipt':receipt
     }});
-    if (r.ok) announce('result','已取消队列任务，已送入打印机的页面可能继续打印。','success');
-    else announce('result','未能取消，任务可能已完成或撤销权限已过期。','error');
-    if (r.status !== 503) { receipt = ''; cancel.hidden = true; }
+    if (r.ok) {
+      stopPoll();
+      announce('result','已取消队列任务，已送入打印机的页面可能继续打印。','success');
+    } else {
+      let msg = '未能取消，任务可能已完成或撤销权限已过期。';
+      try {
+        const body = await r.json();
+        if (body && body.message) msg = '未能取消：' + body.message;
+      } catch {}
+      announce('result', msg, 'error');
+    }
+    if (r.status !== 503) { stopPoll(); receipt = ''; cancel.hidden = true; }
   } catch {
     announce('result','连接中断，取消结果未知，请核对打印机。','error');
   } finally {
@@ -23,6 +152,7 @@ cancel.onclick = async () => {
     update();
   }
 };
+
 async function detectType(f) {
   const head = new Uint8Array(await f.slice(0, 8).arrayBuffer());
   const types = [
@@ -35,42 +165,65 @@ async function detectType(f) {
   const declared = f.type === 'image/jpg' ? 'image/jpeg' : f.type;
   return ['', 'application/octet-stream', found[0]].includes(declared) ? found[0] : '';
 }
+
 function announce(id, msg, cls = '') {
   byId(id).textContent = msg;
   byId(id).className = cls;
 }
+
 function resetFile() {
   valid = false;
   mime = '';
   byId('name').textContent = '选择 PDF 或图片';
   byId('size').textContent = 'PDF、JPEG 或 PNG，最大 16 MiB';
 }
+
 function update() {
   byId('warn').hidden = selected()?.value !== 'epson';
   send.disabled = busy || !valid || !selected();
   cancel.disabled = busy || !receipt;
 }
-async function queues() {
+
+async function queues(keepDiag = false) {
   refresh.disabled = true;
   choices.forEach(r => { r.disabled = true; });
   update();
   announce('connection', '正在获取打印队列…');
   try {
     const response = await fetch('/api/health', {cache:'no-store'});
-    if (!response.ok) throw Error('offline');
-    const {queues} = await response.json();
-    choices.forEach(r => { r.disabled = !queues.includes(r.value); });
+    let data = null;
+    try { data = await response.json(); } catch {}
+    if (!data) throw Error('offline');
+    const available = Array.isArray(data.queues) ? data.queues : [];
+    const lines = renderPrinters(data.printers || {});
+    if (data.service_error) lines.unshift('服务状态: ' + data.service_error);
+    if (!receipt && !keepDiag) setDiag(lines, !available.length && lines.length > 0);
+    choices.forEach(r => { r.disabled = !available.includes(r.value); });
     const ready = choices.filter(r => !r.disabled);
-    if (!ready.length) throw Error('offline');
+    if (!ready.length) {
+      announce('connection', data.service_error || '当前无可用打印队列，请查看上方设备报错。', 'error');
+      return;
+    }
     if (!selected()) ready[0].checked = true;
-    announce('connection', ready.length + ' 个队列可接收任务', 'success');
+    const warnCount = Object.values(data.printers || {}).filter(p => p && p.severity === 'warn').length;
+    const errCount = Object.values(data.printers || {}).filter(p => p && p.severity === 'error').length;
+    if (errCount > 0) {
+      announce('connection', ready.length + ' 个队列可用，另有 ' + errCount + ' 台设备异常，请留意提示。', 'warn');
+    } else if (warnCount > 0) {
+      announce('connection', ready.length + ' 个队列可接收任务（含提醒，详见设备卡片）', 'warn');
+    } else {
+      announce('connection', ready.length + ' 个队列可接收任务', 'success');
+    }
   } catch {
+    renderPrinters({});
+    if (!keepDiag) setDiag([], false);
     announce('connection', '未连接到打印服务，请检查设备后刷新。', 'error');
   } finally {
     refresh.disabled = false;
     update();
   }
 }
+
 file.onchange = async () => {
   const f = file.files[0];
   valid = false;
@@ -93,13 +246,16 @@ file.onchange = async () => {
   else announce('result','提交前请确认目标打印机已装纸。');
   update();
 };
+
 choices.forEach(r => { r.onchange = update; });
-refresh.onclick = queues;
+refresh.onclick = () => queues(false);
+
 document.querySelector('form').onsubmit = async e => {
   e.preventDefault();
   if (send.disabled || busy) return;
   const model = selected().value, f = file.files[0], copies = byId('copies');
   busy = true;
+  stopPoll();
   [refresh,file,copies,byId('devices')].forEach(c => { c.disabled = true; });
   announce('result','正在提交，请勿重复操作…');
   update();
@@ -114,10 +270,27 @@ document.querySelector('form').onsubmit = async e => {
       cancel.textContent = '取消任务 ' + job;
       file.value = '';
       resetFile();
-      announce('result','已进入队列 ' + job + '，请在打印机确认出纸。','success');
+      announce('result','已进入队列 ' + job + '，正在跟踪打印状态…','success');
+      if (receipt) {
+        pollStopAt = Date.now() + 300000;
+        pollTimer = setTimeout(pollJob, 1500);
+      }
     } else {
+      let serverMsg = '';
+      try {
+        const body = await r.json();
+        if (body && (body.error || body.detail)) {
+          serverMsg = body.error || '';
+          const lines = [];
+          if (body.error) lines.push(body.error);
+          if (body.reasons && body.reasons.length) lines.push('原因码: ' + body.reasons.join(', '));
+          if (body.detail) lines.push('服务详情: ' + body.detail);
+          setDiag(lines, true);
+        }
+      } catch {}
       const errors = {400:'文件内容为空或请求无效。',403:'请用路由器局域网 IP 打开本页。',408:'上传超时，请重试。',413:'文件超过 16 MiB。',415:'文件格式不支持。',507:'外置盘可用空间不足。'};
-      announce('result',errors[r.status] || '服务未确认提交，请先检查队列，避免重复打印。','error');
+      announce('result', serverMsg || errors[r.status] || '服务未确认提交，请先检查队列，避免重复打印。', 'error');
+      if (r.status === 503) queues(true);
     }
   } catch {
     announce('result','连接中断，任务结果未知。请先检查打印机再决定是否重试。','error');
