@@ -33,15 +33,18 @@
 	fi
 	case "$(uci -q get 'transmission.@transmission[0].enabled')" in
 	1|true|on|yes)
+		role=''
 		case "$(uci -q get 'transmission.@transmission[0].download_dir')" in
 			/tmp/run/ty-usb/data/Downloads) role=data;;
 			/tmp/run/ty-usb/logs/Downloads) role=logs;;
-			*) /etc/init.d/transmission stop || logger -t ty-usb '下载服务停止失败'; exit 0;;
+			*) /etc/init.d/transmission stop || logger -t ty-usb '下载服务停止失败';;
 		esac
-		if ready "$role"; then
-			/etc/init.d/transmission running || /etc/init.d/transmission start || logger -t ty-usb '下载启动失败'
-		else
-			/etc/init.d/transmission stop || logger -t ty-usb '下载服务停止失败'
+		if [ -n "$role" ]; then
+			if ready "$role"; then
+				/etc/init.d/transmission running || /etc/init.d/transmission start || logger -t ty-usb '下载启动失败'
+			else
+				/etc/init.d/transmission stop || logger -t ty-usb '下载服务停止失败'
+			fi
 		fi
 		;;
 	esac
