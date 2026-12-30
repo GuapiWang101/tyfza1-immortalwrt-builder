@@ -91,7 +91,7 @@
 
 ### 3. IPTV 与组播说明
 
-- **已自带**：内核 `rtl9617c-fe` 硬件组播转发、PE 协处理器 IPTV 组播直发、`luci-app-rtl9617c-pon` 内置「IPTV & 组播」页面（查看 OLT 组播通道、开关网桥 IGMP snooping / querier），以及随 `files/` 打入固件的 `/www/iptv.m3u8`（访问 `http://192.168.1.1/iptv.m3u8`）。
+- **已自带**：内核 `rtl9617c-fe` 硬件组播转发、PE 协处理器 IPTV 组播直发、`luci-app-rtl9617c-pon` 内置「IPTV & 组播」页面（查看 OLT 组播通道、开关网桥 IGMP snooping / querier）。默认不内置第三方 `/www/iptv.m3u8` 频道列表（如需内置可自行放入 `files/www/iptv.m3u8`）。
 - **IPTV v2 融合套件**：`luci-app-rtl9617c-iptv-v2`（上游 2026-12-10 新增）集成 PE 0-CPU M2U 多播保活 + `rtl9617c-iptv-msd`（FCC 快速换台 / RTSP 转 HTTP 单播）。默认的 `WITH_RTP2HTTPD` 可选依赖已显式关闭——`rtp2httpd` 只在 ImmortalWrt packages feed 存在，`lyq1996` 原生源码的官方 feed 没有，为保证两种源码都能编译，保持关闭。
 - **未默认预装**：不包含 `udpxy` / `luci-app-udpxy` 和 `igmpproxy`；如有需要可在 `configs/rtl9617c.config` 中追加对应包（官方 OpenWrt feeds 均有提供）。
 
@@ -110,8 +110,7 @@
 | `configs/rtl9617c.config` | RTL9617C 基准配置（公共套件 + 中文 LuCI + 附加插件组合） |
 | `configs/release.config` | 额外网络增强包（BBR / CAKE / flow offload / WireGuard / tproxy / UPnP 等），自动叠加 |
 | `diy-part1.sh` | feeds update 前按需拉取 `luci-app-zerotier` 到 `package/custom`；修正 `image/Makefile` 并按机型注入 FXS / FTTR 功能包 |
-| `diy-part2.sh` | 配置加载后设置默认时区 `Asia/Shanghai` 并校验 `files/www/iptv.m3u8` |
-| `files/www/iptv.m3u8` | 自定义 IPTV 直播列表，打包至固件 `/www/iptv.m3u8` |
+| `diy-part2.sh` | 配置加载后设置默认时区 `Asia/Shanghai`，若提供 `files/www/iptv.m3u8` 则校验格式 |
 | `.config` | 旧版兜底配置；workflow 的 `config_file=auto` 会优先使用 `configs/rtl9617c.config` |
 
 ---
@@ -123,7 +122,7 @@
 | 项目 | 行为 |
 |---|---|
 | 时区 | 修改为 **Asia/Shanghai (`CST-8`)** |
-| IPTV 列表 | 校验并带入 `/www/iptv.m3u8` |
+| IPTV 列表 | 默认不内置第三方频道列表（如手动放入 `files/www/iptv.m3u8` 则自动校验） |
 | 默认 LAN / 主机名 / 版本号 | 保持上游默认（`192.168.1.1` / `OpenWrt`） |
 | CPU 默认频率 | 遵循上游首启脚本默认锁定 **1000 MHz**（稳定性优先，可在 LuCI 中按需调整 OPP 档位） |
 
