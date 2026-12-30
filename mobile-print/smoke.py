@@ -97,29 +97,44 @@ def chinese_pdf():
     return page
 
 
-def cancel_test():
+def cancel_test(target='127.0.0.1'):
     import struct
     import re
-    response = subprocess.check_output(['lp','-U','owner1','-h','127.0.0.1:8631','-d','brother',
+    response = subprocess.check_output(['lp','-U','owner1','-h',target+':8631','-d','brother',
                                        '-H','hold',str(base/'chinese.pdf')], text=True)
     job = int(re.search(r'brother-(\d+)', response)[1])
 
     def attr(tag, key, value):
         return struct.pack('>BH',tag,len(key))+key+struct.pack('>H',len(value))+value
 
-    for name in (b'owner2', b'owner1'):
-        body = (struct.pack('>BBHIB',2,0,8,1,1) +
+    def ipp(op, user, job_id=None, host_hdr=None):
+        host = host_hdr or (target + ':8631')
+        body = (struct.pack('>BBHIB',2,0,op,1,1) +
                 attr(71,b'attributes-charset',b'utf-8')+attr(72,b'attributes-natural-language',b'en')+
-                attr(69,b'printer-uri',b'ipp://127.0.0.1:8631/printers/brother')+
-                attr(33,b'job-id',struct.pack('>I',job))+attr(66,b'requesting-user-name',name)+b'\x03')
-        client = http.client.HTTPConnection('127.0.0.1',8631,timeout=4)
-        client.request('POST','/printers/brother',body,{'Content-Type':'application/ipp'})
+                attr(69,b'printer-uri',f'ipp://{host}/printers/brother'.encode())+
+                (attr(33,b'job-id',struct.pack('>I',job_id)) if job_id is not None else b'')+
+                attr(66,b'requesting-user-name',user)+b'\x03')
+        client = http.client.HTTPConnection(target,8631,timeout=4)
+        headers = {'Content-Type':'application/ipp'}
+        if host_hdr:
+            headers['Host'] = host_hdr
+        client.request('POST','/printers/brother',body,headers)
         reply = client.getresponse()
         result = reply.read()
         client.close()
+        return reply.status, result[2:4].hex() if len(result) >= 4 else ''
+
+    # 批量取消必须被拒绝，异名取消必须被拒绝，同名属主允许明文取消。
+    status_bulk, ipp_bulk = ipp(0x003b, b'owner1')
+    assert status_bulk != 200 or ipp_bulk != '0000', (status_bulk, ipp_bulk)
+    for name in (b'owner2', b'owner1'):
+        code, ipp_code = ipp(0x0008, name, job)
         pending = subprocess.check_output(['lpstat','-h','127.0.0.1:8631','-o'], text=True)
-        print('取消测试',name,reply.status, result[2:4].hex(),pending.strip()[:24])
+        print('取消测试', target, name, code, ipp_code, pending.strip()[:24], flush=True)
         assert (f'brother-{job} ' in pending) == (name != b'owner1')
+    if not target.startswith('127.'):
+        assert ipp(0x000b, b'owner1', host_hdr='ImmortalWrt.local:8631') == (200, '0000')
+    assert ipp(0x000b, b'owner1', host_hdr='evil.example:8631')[0] == 400
 
 
 if __name__ == '__main__':
@@ -131,6 +146,7 @@ if __name__ == '__main__':
     cancel_test()
     raster(3)
     raster(4)
+    assert submit('brother', 'application/pdf', b'') == 400
     assert submit('brother', 'image/jpeg', b'invalid') == 415
     assert submit('other', 'application/pdf', b'%PDF-') == 404
     for name in ('brother', 'epson'):
