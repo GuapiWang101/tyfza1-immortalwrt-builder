@@ -1,0 +1,292 @@
+"""上位机打印机报错承接与任务状态查询回归测试（纯离线合成数据）。"""
+from email.message import Message
+import http.client
+import importlib.util
+import io
+import json
+import os
+import struct
+import subprocess
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+APP = ROOT / 'mobile-print/runtime'
+SPEC = importlib.util.spec_from_file_location('rc4_mobile', APP / 'main.py')
+app = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(app)
+
+
+def build_ipp_response(status_code, attrs):
+    body = bytearray(struct.pack('>BBHIB', 2, 0, status_code, 1, 0x04))
+    for tag, name, value in attrs:
+        if tag in (0x21, 0x23):
+            raw_val = struct.pack('>I', value)
+        elif tag == 0x22:
+            raw_val = b'\x01' if value else b'\x00'
+        else:
+            raw_val = value.encode('utf-8') if isinstance(value, str) else value
+        body += app.ipp_attr(tag, name, raw_val)
+    body += b'\x03'
+    return bytes(body)
+
+
+class PrinterErrorReportingTest(unittest.TestCase):
+    def test_cupsd_preserves_job_history_metadata_only(self):
+        cfg = (APP / 'cupsd.conf').read_text(encoding='utf-8')
+        self.assertIn('PreserveJobHistory 120', cfg)
+        self.assertIn('PreserveJobFiles No', cfg)
+
+    def test_ipp_parse_multivalue_and_bounds(self):
+        raw = build_ipp_response(0x0000, [
+            (0x23, 'printer-state', 5),
+            (0x22, 'printer-is-accepting-jobs', True),
+            (0x44, 'printer-state-reasons', 'media-empty-error'),
+            (0x44, '', 'cover-open-error'),
+            (0x41, 'printer-state-message', 'Out of paper'),
+        ])
+        st, attrs = app.parse_ipp(raw)
+        self.assertEqual(st, 0)
+        self.assertEqual(attrs['printer-state'], [5])
+        self.assertEqual(attrs['printer-is-accepting-jobs'], [True])
+        self.assertEqual(attrs['printer-state-reasons'], ['media-empty-error', 'cover-open-error'])
+        self.assertEqual(attrs['printer-state-message'], ['Out of paper'])
+        with self.assertRaises(ValueError):
+            app.parse_ipp(b'\x02\x00')
+        with self.assertRaises(ValueError):
+            app.parse_ipp(b'\x02\x00\x00\x00\x00\x00\x00\x01\x44\x00\x99')
+
+    def test_reason_info_and_log_sanitization(self):
+        self.assertIsNone(app.reason_info('none'))
+        self.assertEqual(app.reason_info('media-empty-error')[0:2], ('media-empty', '缺纸'))
+        self.assertEqual(app.reason_info('media-empty-error')[3], 'error')
+        self.assertEqual(app.reason_info('media-jam')[1], '卡纸')
+        self.assertEqual(app.reason_info('cover-open-warning')[3], 'error')
+        self.assertEqual(app.reason_info('toner-low-warning')[3], 'warn')
+        self.assertEqual(app.reason_info('cups-filter-crashed-error')[1], '渲染崩溃')
+        self.assertEqual(app.reason_info('custom-hw-error')[3], 'error')
+        self.assertIsNone(app.reason_info('unknown-info-flag'))
+
+        raw_msg = 'user web-0123456789abcdef failed on /jobs/spool/secret.pdf from 192.168.1.9:8631 title="合同.pdf"'
+        clean = app.sanitize_detail(raw_msg)
+        self.assertNotIn('secret.pdf', clean)
+        self.assertNotIn('192.168.1.9', clean)
+        self.assertNotIn('web-0123456789abcdef', clean)
+        self.assertNotIn('合同.pdf', clean)
+        self.assertIn('[user]', clean)
+        self.assertIn('[path]', clean)
+        self.assertIn('[ip]', clean)
+
+    def test_port_listening_proc_net_tcp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tcp = Path(tmp) / 'tcp'
+            tcp.write_text(
+                '  sl  local_address rem_address   st\n'
+                '   0: 0100007F:238C 00000000:0000 0A\n'  # 9100 LISTEN on 127.0.0.1
+                '   1: 00000000:238D 00000000:0000 01\n'  # 9101 ESTABLISHED (not LISTEN)
+            )
+            self.assertTrue(app.port_listening(9100, tcp_path=tcp))
+            self.assertFalse(app.port_listening(9101, tcp_path=tcp))
+            self.assertFalse(app.port_listening(9102, tcp_path=tcp))
+            self.assertIsNone(app.port_listening(9100, tcp_path=Path(tmp) / 'missing'))
+
+    def test_cups_log_watch_tracks_job_and_passthrough(self):
+        watch = app.CupsLogWatch(max_entries=4, ttl=120)
+        watch.register_job(12, 'brother')
+        sink = io.StringIO()
+        stream = io.BytesIO(
+            b'I [31/Dec/2026:07:30:00 +0800] Scheduler is running.\n'
+            b'E [31/Dec/2026:07:30:01 +0800] [Job 12] Filter failed on /jobs/tmp/abc.pdf\n'
+            b'E [31/Dec/2026:07:30:02 +0800] Unable to connect to printer epson\n'
+        )
+        watch.pump(stream, sink=sink)
+        self.assertIn('Scheduler is running.', sink.getvalue())
+        self.assertEqual(len(watch.entries), 2)
+        jerr = watch.recent_for_job(12)
+        self.assertIn('渲染失败', jerr['zh'])
+        self.assertNotIn('abc.pdf', jerr['detail'])
+        qerr = watch.recent_for_queue('brother')
+        self.assertIn('渲染失败', qerr['zh'])
+        eerr = watch.recent_for_queue('epson')
+        self.assertIn('打印端口', eerr['zh'])
+
+    def test_collect_health_and_port_down(self):
+        watch = app.CupsLogWatch()
+        with tempfile.TemporaryDirectory() as tmp:
+            tcp = Path(tmp) / 'tcp'
+            tcp.write_text(
+                '  sl  local_address rem_address   st\n'
+                '   0: 00000000:238D 00000000:0000 0A\n'  # 9101 (brother) LISTEN, 9100 (epson) DOWN
+            )
+
+            def fake_ipp(op_id, printer_name, **kwargs):
+                if printer_name == 'brother':
+                    return 0, {
+                        'printer-state': [3],
+                        'printer-is-accepting-jobs': [True],
+                        'printer-state-reasons': ['toner-low-warning'],
+                        'printer-state-message': [''],
+                    }
+                return 0, {
+                    'printer-state': [5],
+                    'printer-is-accepting-jobs': [True],
+                    'printer-state-reasons': ['media-empty-error'],
+                    'printer-state-message': ['Paper tray empty'],
+                }
+
+            with patch.object(app, 'ipp_call', side_effect=fake_ipp):
+                ready, printers, srv_err = app.collect_health({'brother': '1', 'epson': '0'}, logwatch=watch, tcp_path=tcp)
+                self.assertEqual(ready, ['brother'])
+                self.assertIsNone(srv_err)
+                self.assertEqual(printers['brother']['severity'], 'warn')
+                self.assertEqual(printers['brother']['summary'], '碳粉偏低')
+                self.assertEqual(printers['epson']['state'], 'offline')
+                self.assertEqual(printers['epson']['link'], 'port_down')
+                self.assertIn('9100', printers['epson']['message'])
+                self.assertIn('media-empty-error', printers['epson']['reasons'])
+
+    def test_api_health_503_and_job_status_terminal_cache(self):
+        state = {'job_present': True, 'job_state': 8, 'printer_state': 5, 'printer_reasons': ['media-jam-error']}
+
+        class MockIPP(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                return
+
+            def do_POST(self):
+                length = int(self.headers['Content-Length'])
+                req = self.rfile.read(length)
+                op_id = struct.unpack_from('>H', req, 2)[0]
+                if op_id == 0x000b:
+                    body = build_ipp_response(0x0000, [
+                        (0x23, 'printer-state', state['printer_state']),
+                        (0x22, 'printer-is-accepting-jobs', True),
+                        (0x44, 'printer-state-reasons', state['printer_reasons'][0]),
+                        (0x41, 'printer-state-message', 'Jam inside'),
+                    ])
+                elif op_id == 0x0009:
+                    if not state['job_present']:
+                        body = build_ipp_response(0x0406, [])  # client-error-not-found
+                    else:
+                        body = build_ipp_response(0x0000, [
+                            (0x23, 'job-state', state['job_state']),
+                            (0x44, 'job-state-reasons', 'aborted-by-system'),
+                            (0x41, 'job-state-message', 'Filter failed'),
+                            (0x21, 'job-impressions-completed', 0),
+                        ])
+                else:
+                    body = build_ipp_response(0x0501, [])
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/ipp')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = HTTPServer(('127.0.0.1', 0), MockIPP)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with patch.object(app, 'CUPS_PORT', port), patch.object(app, 'port_listening', return_value=True):
+                handler = app.Handler.__new__(app.Handler)
+                captured = []
+                handler.reply = lambda code, payload, mime='application/json': captured.append((code, payload))
+                rec = {
+                    'expires': app.time.monotonic() + 300,
+                    'owner': 'web-abc',
+                    'job': 'brother-7',
+                    'queue': 'brother',
+                    'job_id': 7,
+                    'terminal': None,
+                }
+                handler.server = type('S', (), {
+                    'hosts': {'192.168.1.1:8632'},
+                    'queues': {'brother': '1'},
+                    'receipts': {'tok1': rec},
+                    'logwatch': app.CupsLogWatch(),
+                })()
+                handler.headers = {'Host': '192.168.1.1:8632'}
+                handler.path = '/api/health'
+                handler.do_GET()
+                code, body = captured[-1]
+                self.assertEqual(code, 503)
+                self.assertEqual(body['queues'], [])
+                self.assertEqual(body['printers']['brother']['summary'], '卡纸')
+
+                # 无凭据拒绝查询任务状态
+                handler.path = '/api/job'
+                handler.headers = {'Host': '192.168.1.1:8632'}
+                handler.do_GET()
+                self.assertEqual(captured[-1][0], 403)
+
+                # 持有凭据可查到中止原因并缓存终态
+                handler.headers = {'Host': '192.168.1.1:8632', 'X-Print-Receipt': 'tok1'}
+                handler.do_GET()
+                code, jbody = captured[-1]
+                self.assertEqual(code, 200)
+                self.assertTrue(jbody['done'])
+                self.assertEqual(jbody['state'], 'aborted')
+                self.assertIn('卡纸', jbody['message'])
+
+                # 即使 CUPS 清理任务，依然返回缓存的终态报错
+                state['job_present'] = False
+                handler.do_GET()
+                code, jbody2 = captured[-1]
+                self.assertEqual(code, 200)
+                self.assertEqual(jbody2['state'], 'aborted')
+                self.assertIn('卡纸', jbody2['message'])
+
+                # cancel 409 时返回具体中止原因
+                with patch.object(app.subprocess, 'run', side_effect=subprocess.CalledProcessError(1, ['cancel'])):
+                    handler.cancel()
+                code, cbody = captured[-1]
+                self.assertEqual(code, 409)
+                self.assertEqual(cbody['state'], 'aborted')
+                self.assertIn('卡纸', cbody['message'])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_post_print_returns_reason_when_printer_error(self):
+        handler = app.Handler.__new__(app.Handler)
+        captured = []
+        handler.reply = lambda code, payload, mime='application/json': captured.append((code, payload))
+        handler.path = '/api/print/brother/1'
+        handler.server = type('S', (), {
+            'hosts': {'192.168.1.1:8632'},
+            'queues': {'brother': '1'},
+            'receipts': {},
+            'logwatch': app.CupsLogWatch(),
+        })()
+        msg = Message()
+        msg['Host'] = '192.168.1.1:8632'
+        msg['Origin'] = 'http://192.168.1.1:8632'
+        msg['X-Print-Request'] = 'local'
+        msg['Content-Type'] = 'application/pdf'
+        msg['Content-Length'] = '8'
+        handler.headers = msg
+        handler.rfile = io.BytesIO(b'%PDF-1.4')
+        mock_health = ([], {'brother': {'state': 'stopped', 'reasons': ['media-empty-error'], 'message': '缺纸，请补充 A4 纸张后重试'}}, None)
+        with patch.object(app.shutil, 'disk_usage', return_value=type('D', (), {'free': 1 << 30})()), \
+             patch.object(app, 'collect_health', return_value=mock_health):
+            handler.do_POST()
+        code, body = captured[-1]
+        self.assertEqual(code, 503)
+        self.assertIn('缺纸', body['error'])
+        self.assertEqual(body['reasons'], ['media-empty-error'])
+
+    def test_page_js_syntax_and_no_innerhtml(self):
+        js_path = APP / 'page.js'
+        js = js_path.read_text(encoding='utf-8')
+        self.assertNotIn('innerHTML', js)
+        self.assertNotIn('outerHTML', js)
+        self.assertIn('/api/job', js)
+        proc = subprocess.run(['node', '--check', str(js_path)], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
+if __name__ == '__main__':
+    unittest.main()
