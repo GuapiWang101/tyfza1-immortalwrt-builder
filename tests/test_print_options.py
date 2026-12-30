@@ -1,0 +1,217 @@
+"""打印设置白名单校验、真实 PPD 一致性与前端静态检查（离线）。"""
+import importlib.util
+import io
+import json
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+from email.message import Message
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+APP = ROOT / 'mobile-print/runtime'
+SPEC = importlib.util.spec_from_file_location('mobile_opts', APP / 'main.py')
+mobile = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(mobile)
+
+RC3_SQFS = Path('/Users/guapiwang/Downloads/tyfza1-new/20261230-Mobile-RC3/ty-mobile.sqfs')
+
+
+def _read_ppd(inner_path):
+    res = subprocess.run(
+        ['unsquashfs', '-cat', str(RC3_SQFS), inner_path],
+        capture_output=True, text=True, timeout=10,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or 'unsquashfs failed')
+    return res.stdout
+
+
+def _ppd_choices(text, key):
+    pat = re.compile(rf'^\*{re.escape(key)}\s+([^/\s:]+)(?:/[^:]+)?:', re.MULTILINE)
+    return {m.group(1) for m in pat.finditer(text)}
+
+
+class PrintOptionsTest(unittest.TestCase):
+    def test_matches_real_rc3_ppds(self):
+        if not RC3_SQFS.is_file() or not shutil.which('unsquashfs'):
+            self.skipTest('本地无 RC3 ty-mobile.sqfs 或 unsquashfs，跳过真实 PPD 比对')
+
+        bro_ppd = _read_ppd('opt/print/brother.ppd')
+        bro_sizes = _ppd_choices(bro_ppd, 'PageSize')
+        bro_types = _ppd_choices(bro_ppd, 'MediaType')
+        bro_res = _ppd_choices(bro_ppd, 'Resolution')
+        self.assertTrue({v for v, _ in mobile.BROTHER_PAGE_SIZES}.issubset(bro_sizes))
+        self.assertTrue({v for v, _ in mobile.BROTHER_PAPER_TYPES}.issubset(bro_types))
+        self.assertTrue({v for v, _ in mobile.BROTHER_QUALITIES}.issubset(bro_res))
+        self.assertIn('*brlaserEconomode', bro_ppd)
+        self.assertNotIn('*ColorModel', bro_ppd)
+        self.assertNotIn('*Ink', bro_ppd)
+
+        eps_ppd = _read_ppd('opt/print/epson.ppd')
+        eps_sizes = _ppd_choices(eps_ppd, 'PageSize')
+        eps_ink = _ppd_choices(eps_ppd, 'Ink')
+        eps_media = _ppd_choices(eps_ppd, 'MediaType')
+        self.assertTrue({v for v, _ in mobile.EPSON_PAGE_SIZES}.issubset(eps_sizes))
+        self.assertEqual(eps_ink, {'COLOR', 'MONO'})
+        for ptype, _, quals in mobile.EPSON_PAPER_TYPES:
+            for q in quals:
+                self.assertIn(f'{ptype}_{q}', eps_media, f'缺失 {ptype}_{q}')
+            for absent in {'DRAFT', 'NORMAL', 'HIGH'} - set(quals):
+                self.assertNotIn(f'{ptype}_{absent}', eps_media, f'不应出现 {ptype}_{absent}')
+
+    def test_defaults_when_query_empty(self):
+        b_opts, b_sum = mobile.resolve_print_options('brother', '')
+        self.assertEqual(
+            b_opts,
+            ['-o', 'PageSize=A4', '-o', 'Resolution=600dpi', '-o', 'MediaType=PLAIN',
+             '-o', 'brlaserEconomode=False', '-o', 'fit-to-page'],
+        )
+        self.assertIn('A4', b_sum)
+        self.assertIn('黑白', b_sum)
+
+        e_opts, e_sum = mobile.resolve_print_options('epson', '')
+        self.assertEqual(
+            e_opts,
+            ['-o', 'PageSize=A4', '-o', 'Ink=COLOR', '-o', 'MediaType=PLAIN_NORMAL',
+             '-o', 'fit-to-page'],
+        )
+        self.assertIn('彩色', e_sum)
+        self.assertIn('标准', e_sum)
+
+    def test_valid_custom_options(self):
+        b_opts, b_sum = mobile.resolve_print_options(
+            'brother',
+            'paper_size=A5&color=mono&quality=1200dpi&paper_type=THICK&economode=1&fit=0',
+        )
+        self.assertEqual(
+            b_opts,
+            ['-o', 'PageSize=A5', '-o', 'Resolution=1200dpi', '-o', 'MediaType=THICK',
+             '-o', 'brlaserEconomode=True'],
+        )
+        self.assertIn('省粉', b_sum)
+        self.assertIn('原尺寸', b_sum)
+
+        e_opts, e_sum = mobile.resolve_print_options(
+            'epson',
+            'paper_size=4X6FULL&color=mono&quality=DRAFT&paper_type=PMPHOTO&fit=true',
+        )
+        self.assertEqual(
+            e_opts,
+            ['-o', 'PageSize=4X6FULL', '-o', 'Ink=MONO', '-o', 'MediaType=PMPHOTO_DRAFT',
+             '-o', 'fit-to-page'],
+        )
+        self.assertIn('黑白', e_sum)
+        self.assertIn('草稿', e_sum)
+
+    def test_rejects_invalid_and_injection_queries(self):
+        bad_cases = [
+            ('brother', 'color=color'),
+            ('brother', 'paper_size=A4%3Brm'),
+            ('brother', 'quality=2400dpi'),
+            ('brother', 'paper_type=PMPHOTO'),
+            ('brother', 'extra=1'),
+            ('brother', 'paper_size=A4&paper_size=A5'),
+            ('brother', 'fit=maybe'),
+            ('brother', 'economode=2'),
+            ('epson', 'economode=1'),
+            ('epson', 'economode=0'),
+            ('epson', 'paper_type=PLAIN&quality=DRAFT'),
+            ('epson', 'paper_type=ENV&quality=DRAFT'),
+            ('epson', 'color=cmyk'),
+            ('epson', 'paper_size=A3'),
+            ('epson', 'paper_size=A4%0Afoo'),
+            ('unknown', ''),
+        ]
+        for model, qs in bad_cases:
+            with self.assertRaises(ValueError, msg=f'应拒绝 {model} ?{qs}'):
+                mobile.resolve_print_options(model, qs)
+
+    def test_printer_health_exposes_options(self):
+        _, info = mobile._build_printer_health(
+            'epson', '0',
+            {'printer-state': [3], 'printer-is-accepting-jobs': [True], 'printer-state-reasons': ['none']},
+            tcp_path='/nonexistent-proc-tcp',
+        )
+        self.assertEqual(info['options']['color']['default'], 'color')
+        self.assertFalse(info['options']['color']['locked'])
+
+        with mock.patch.object(mobile, 'ipp_call', side_effect=OSError('down')):
+            _, printers, _ = mobile.collect_health({'brother': '1'}, tcp_path='/nonexistent-proc-tcp')
+        self.assertTrue(printers['brother']['options']['color']['locked'])
+        self.assertIsNotNone(printers['brother']['options']['economode'])
+
+    def _invoke_post(self, path, body=b'%PDF-1.4\n%test\n'):
+        replies = []
+        handler = mobile.Handler.__new__(mobile.Handler)
+        handler.path = path
+        headers = Message()
+        headers['Host'] = '192.168.1.1:8632'
+        headers['Origin'] = 'http://192.168.1.1:8632'
+        headers['X-Print-Request'] = 'local'
+        headers['Content-Type'] = 'application/pdf'
+        headers['Content-Length'] = str(len(body))
+        handler.headers = headers
+        handler.rfile = io.BytesIO(body)
+        handler.connection = mock.Mock()
+
+        class Server:
+            hosts = {'192.168.1.1:8632'}
+            queues = {'brother': '1', 'epson': '0'}
+            receipts = {}
+            logwatch = None
+
+        handler.server = Server()
+        handler.reply = lambda code, payload, mime='application/json': replies.append((code, payload))
+        handler.do_POST()
+        return replies[-1]
+
+    def test_do_post_validates_and_forwards_lp_options(self):
+        with mock.patch.object(mobile.subprocess, 'run') as run_mock:
+            code, payload = self._invoke_post('/api/print/brother/1?color=color')
+            self.assertEqual(code, 400)
+            self.assertIn('黑白', payload['error'])
+            run_mock.assert_not_called()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_jobs = mobile.JOBS
+            mobile.JOBS = Path(tmp)
+            try:
+                fake_disk = mock.Mock(free=1024 * 1024 * 1024)
+                fake_run = mock.Mock(stdout='request id is epson-42 (1 file(s))\n')
+                with mock.patch.object(mobile.shutil, 'disk_usage', return_value=fake_disk), \
+                     mock.patch.object(mobile, 'collect_health', return_value=(['epson'], {'epson': {}}, None)), \
+                     mock.patch.object(mobile.subprocess, 'run', return_value=fake_run) as run_mock:
+                    code, payload = self._invoke_post(
+                        '/api/print/epson/2?paper_size=A5&color=mono&quality=HIGH&paper_type=SFINE&fit=0',
+                    )
+                    self.assertEqual(code, 202)
+                    self.assertEqual(payload['job'], 'epson-42')
+                    self.assertIn('A5', payload['summary'])
+                    self.assertIn('黑白', payload['summary'])
+                    cmd = run_mock.call_args.args[0]
+                    self.assertIn('PageSize=A5', cmd)
+                    self.assertIn('Ink=MONO', cmd)
+                    self.assertIn('MediaType=SFINE_HIGH', cmd)
+                    self.assertNotIn('fit-to-page', cmd)
+            finally:
+                mobile.JOBS = old_jobs
+
+    def test_frontend_elements_and_safety(self):
+        html = (APP / 'index.html').read_text(encoding='utf-8')
+        for elem_id in ('paper-size', 'copies', 'color', 'quality', 'paper-type', 'fit', 'economode', 'economode-wrap', 'quality-warn', 'opt-note'):
+            self.assertIn(f'id="{elem_id}"', html)
+        js = (APP / 'page.js').read_text(encoding='utf-8')
+        for banned in ('innerHTML', 'outerHTML', 'document.write'):
+            self.assertNotIn(banned, js)
+        self.assertIn('URLSearchParams', js)
+        if shutil.which('node'):
+            res = subprocess.run(['node', '--check', str(APP / 'page.js')], capture_output=True, text=True, timeout=5)
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+
+if __name__ == '__main__':
+    unittest.main()
