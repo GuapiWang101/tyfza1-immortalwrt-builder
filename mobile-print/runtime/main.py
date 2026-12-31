@@ -1,5 +1,6 @@
 """只在可信局域网内受理打印。由固件在只读 ARM64 文件系统内启动。"""
 from collections import deque
+from contextlib import nullcontext
 import http.client
 import ipaddress
 import json
@@ -8,6 +9,7 @@ import re
 import resource
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -15,7 +17,7 @@ import tempfile
 import threading
 import time
 import uuid
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -317,7 +319,7 @@ LOG_PATTERNS = [
     (r'broken pipe|error writing|write failed|socket.*error', '向打印机发送数据时连接中断，请检查电源与 USB 线'),
     (r'no such device|device disconnected', 'USB 打印设备已断开，请重新插拔确认'),
     (r'no space left|disk full', '外置打印盘空间已满，无法继续处理任务'),
-    (r'out of memory|cannot allocate|killed|oom', '打印渲染内存不足，请尝试降低 PDF 复杂度或分批打印'),
+    (r'\b(?:out of memory|cannot allocate memory|cannot allocate|oom[- ]?kill(?:er|ed)?|oom)\b', '打印渲染内存不足，请尝试降低 PDF 复杂度或分批打印'),
     (r'filter failed|rastertobrlaser|epson-escpr|ghostscript|gs exited', '文档渲染失败，请检查文件是否损坏或重新导出 PDF'),
     (r'media[- ]jam|paper jam', '打印机报告卡纸，请打开清理'),
     (r'out of paper|media[- ]empty|no paper', '打印机报告缺纸，请补充对应尺寸纸张'),
@@ -339,21 +341,62 @@ def document_type(declared, header):
 
 
 def sanitize_detail(text, limit=160):
-    """脱敏服务报错文本：移除路径、IPv4/IPv6、内部用户名、文档名和异常控制字符。"""
+    """脱敏服务报错文本：移除路径（含空格）、IPv4/IPv6、内部用户名、文档名和异常控制字符。"""
     if not text:
         return ''
     cleaned = str(text)
     cleaned = re.sub(r'\bweb-[0-9a-f]{8,}\b', '[user]', cleaned, flags=re.I)
-    cleaned = re.sub(r'\b(user|owner|requesting-user-name)\s*[:=]\s*(?:"[^"]*"|\'[^\']*\'|\S+)',
-                     lambda m: f'{m.group(1)}=[user]', cleaned, flags=re.I)
+    cleaned = re.sub(
+        r'\b(user(?:name)?|owner|requesting-user-name)\s*(?:[:=]\s*|\s+)(?:"[^"]*"|\'[^\']*\'|\S+)',
+        lambda m: f'{m.group(1)}=[user]',
+        cleaned,
+        flags=re.I,
+    )
     cleaned = re.sub(r'\bfor\s+user\s+(?:"[^"]*"|\'[^\']*\'|\S+)', 'for user [user]', cleaned, flags=re.I)
-    cleaned = re.sub(r'\[[0-9a-fA-F:]{2,45}\](?::\d+)?', '[ip]', cleaned)
-    cleaned = re.sub(r'(?<![0-9a-fA-F:])(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}(?![0-9a-fA-F:])', '[ip]', cleaned)
-    cleaned = re.sub(r'(?<![0-9a-fA-F:])(?:[0-9a-fA-F]{0,4}:){1,7}:(?:[0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4})*)?(?:\d{1,3}(?:\.\d{1,3}){3})?(?:%[0-9a-zA-Z]+)?(?![0-9a-fA-F:])',
-                     lambda m: '[ip]' if '::' in m.group(0) else m.group(0), cleaned)
+    cleaned = re.sub(r'\bjob\s+owned\s+by\s+(?:"[^"]*"|\'[^\']*\'|\S+)', 'job owned by [user]', cleaned, flags=re.I)
+    # 优先处理带方括号 IPv6、完整/压缩 IPv6（含 IPv4 映射地址与 %zone）再处理纯 IPv4
+    cleaned = re.sub(r'\[[0-9a-fA-F:.]{2,64}(?:%[0-9a-zA-Z._-]+)?\](?::\d+)?', '[ip]', cleaned)
+    cleaned = re.sub(
+        r'(?<![0-9a-fA-F:])(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}(?:%[0-9a-zA-Z._-]+)?(?![0-9a-fA-F:])',
+        '[ip]',
+        cleaned,
+    )
+    cleaned = re.sub(
+        r'(?<![0-9a-fA-F:])(?:[0-9a-fA-F]{1,4}:){1,6}:(?:\d{1,3}\.){3}\d{1,3}(?:%[0-9a-zA-Z._-]+)?(?![0-9a-fA-F:])',
+        '[ip]',
+        cleaned,
+    )
+    cleaned = re.sub(
+        r'(?<![0-9a-fA-F:])::(?:[0-9a-fA-F]{1,4}:){0,5}(?:\d{1,3}\.){3}\d{1,3}(?:%[0-9a-zA-Z._-]+)?(?![0-9a-fA-F:])',
+        '[ip]',
+        cleaned,
+    )
+    cleaned = re.sub(
+        r'(?<![0-9a-fA-F:])(?:[0-9a-fA-F]{0,4}:){1,7}:(?:[0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4})*)?(?:%[0-9a-zA-Z._-]+)?(?![0-9a-fA-F:])',
+        lambda m: '[ip]' if '::' in m.group(0) else m.group(0),
+        cleaned,
+    )
     cleaned = re.sub(r'(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?', '[ip]', cleaned)
+    # 先移除带引号的已知路径，再移除不含引号但可能含空格的已知路径
+    cleaned = re.sub(
+        r'"/(?:opt/print|jobs|tmp|usr|var|etc|dev|home|root|run|mnt)(?:/[^"]*)?"',
+        '"[path]"',
+        cleaned,
+    )
+    cleaned = re.sub(
+        r"'/(?:opt/print|jobs|tmp|usr|var|etc|dev|home|root|run|mnt)(?:/[^']*)?'",
+        "'[path]'",
+        cleaned,
+    )
+    cleaned = re.sub(
+        r'/(?:opt/print|jobs|tmp|usr|var|etc|dev|home|root|run|mnt)/[^\r\n"\'<>|;,)\]]+?(?=\s+(?:for|from|on|by|with|in|user|username|owner|failed|error|exit|status|returned|and)\b|["\'<>|;,)\]]|$)',
+        '[path]',
+        cleaned,
+        flags=re.I,
+    )
     cleaned = re.sub(r'/(?:opt/print|jobs|tmp|usr|var|etc|dev|home|root|run|mnt)(?:/[^\s"\')\]>,;]*)?', '[path]', cleaned)
     cleaned = re.sub(r'\b(?:job-name|title|document-name|doc(?:ument)?)\s*[:=]\s*(?:"[^"]*"|\'[^\']*\'|\S+)', '[doc]', cleaned, flags=re.I)
+    cleaned = re.sub(r'\b[^\s"\'/\\:;<>|]{1,80}\.(?:pdf|jpe?g|png|ps|pwg|urf)\b', '[doc]', cleaned, flags=re.I)
     cleaned = ''.join(ch if ch.isprintable() and ch not in '\r\n\t' else ' ' for ch in cleaned)
     cleaned = re.sub(r'\s+', ' ', cleaned).strip()
     return cleaned[:limit]
@@ -460,10 +503,14 @@ def parse_ipp(data, expected_req_id=None):
         if name is None:
             continue
         last_name = name
-        if tag in (0x21, 0x23) and vlen == 4:
+        if tag in (0x21, 0x23):
+            if vlen != 4:
+                raise ValueError('IPP 整数属性长度无效')
             val = struct.unpack('>I', raw)[0]
-        elif tag == 0x22 and vlen == 1:
-            val = bool(raw[0])
+        elif tag == 0x22:
+            if vlen != 1 or raw[0] not in (0, 1):
+                raise ValueError('IPP 布尔属性无效')
+            val = raw[0] == 1
         elif tag in (0x41, 0x42, 0x44, 0x45, 0x47, 0x48, 0x49):
             val = raw.decode('utf-8', 'replace')
         elif tag in (0x10, 0x11, 0x12, 0x13, 0x15):
@@ -518,8 +565,11 @@ def port_listening(port, tcp_path='/proc/net/tcp', ports_path='/jobs/ports.json'
     if ports_path:
         ppath = Path(ports_path)
         try:
-            st = ppath.stat()
-            if time.time() - st.st_mtime > max_age_s:
+            st = ppath.lstat()
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            age = time.time() - st.st_mtime
+            if age < -5 or age > max_age_s:
                 return None
             data = json.loads(ppath.read_text(encoding='utf-8'))
             val = data.get(target_port) if isinstance(data, dict) else None
@@ -561,7 +611,7 @@ class CupsLogWatch:
         if is_err and re.search(r'Unknown directive|No limit for|Scheduler is running', stripped, re.I) and not zh:
             return
         job_match = re.search(r'\[Job\s+(\d+)\]', stripped)
-        job_id = int(job_match.group(1)) if job_match else None
+        job_id = int(job_match.group(1)) if (job_match and len(job_match.group(1)) <= 12) else None
         q_match = re.search(r'\b(brother|epson)(?:-\d+)?\b', stripped, re.I)
         queue = q_match.group(1).lower() if q_match else None
         detail = sanitize_detail(re.sub(r'^[EWI]\s+\[[^\]]+\]\s*(?:\[Job\s+\d+\]\s*)?', '', stripped))
@@ -662,7 +712,8 @@ def _build_printer_health(key, slot, ipp_attrs, logwatch=None, tcp_path='/proc/n
         state = PRINTER_STATES[raw_state]
     else:
         state = 'unknown'
-    accepting = bool((ipp_attrs.get('printer-is-accepting-jobs') or [False])[0])
+    raw_acc = (ipp_attrs.get('printer-is-accepting-jobs') or [False])[0]
+    accepting = raw_acc is True
     raw_reasons = [str(r) for r in ipp_attrs.get('printer-state-reasons', []) if r and r != 'none']
     cups_msg = sanitize_detail((ipp_attrs.get('printer-state-message') or [''])[0])
     listening = port_listening(9100 + int(slot), tcp_path=tcp_path, ports_path=ports_path)
@@ -688,13 +739,18 @@ def _build_printer_health(key, slot, ipp_attrs, logwatch=None, tcp_path='/proc/n
             messages.append(desc)
 
     log_entry = logwatch.recent_for_queue(key) if logwatch else None
-    ready = accepting and state in ('idle', 'printing') and severity != 'error' and link != 'port_down'
+    ready = accepting and state in ('idle', 'printing') and severity != 'error' and link == 'ok'
 
     if link == 'port_down':
         state = 'offline'
         severity = 'error'
         summaries.insert(0, '端口未监听')
         messages.insert(0, f'USB 打印端口 910{slot} 未监听，请检查打印机电源、USB 线或 p910nd 服务')
+    elif link == 'unknown':
+        severity = 'error'
+        if '链路状态未知' not in summaries:
+            summaries.insert(0, '链路状态未知')
+        messages.insert(0, f'无法确认 USB 打印端口 910{slot} 状态（端口监控数据缺失或已过期），请检查宿主机端口监控')
     elif not accepting:
         severity = 'error'
         if '已停止接收' not in summaries:
@@ -769,7 +825,7 @@ def collect_health(queues, logwatch=None, tcp_path='/proc/net/tcp', ports_path='
                 ),
                 timeout=2.0,
             )
-            if st >= 0x0400:
+            if not (0x0000 <= st <= 0x00ff):
                 raise OSError(f'IPP 0x{st:04x}')
             ok, detail = _build_printer_health(key, slot, attrs, logwatch=logwatch, tcp_path=tcp_path, ports_path=ports_path)
             printers[key] = detail
@@ -828,11 +884,13 @@ def _unpack_receipt(record):
 
 def _build_job_status(record, ipp_attrs, printer_info=None, logwatch=None):
     state_code = (ipp_attrs.get('job-state') or [0])[0]
+    if not isinstance(state_code, int) or isinstance(state_code, bool):
+        state_code = 0
     state = JOB_STATES.get(state_code, 'unknown')
     raw_reasons = [str(r) for r in ipp_attrs.get('job-state-reasons', []) if r and r != 'none']
     cups_msg = sanitize_detail((ipp_attrs.get('job-state-message') or [''])[0])
     pages = (ipp_attrs.get('job-impressions-completed') or [None])[0]
-    if not isinstance(pages, int):
+    if not isinstance(pages, int) or isinstance(pages, bool) or pages < 0:
         pages = None
 
     severity = 'ok' if state == 'completed' else ('error' if state in ('aborted', 'stopped') else 'info')
@@ -893,9 +951,11 @@ def _build_job_status(record, ipp_attrs, printer_info=None, logwatch=None):
     }
 
 
-def query_job_status(record, queues, logwatch=None):
+def query_job_status(record, queues, logwatch=None, receipts_lock=None):
     """查询单条任务状态；仅 IPP 0x0406 (not-found) 视为已过期清理，其余错误按 503 暂时异常返回。"""
-    rec = _unpack_receipt(record)
+    guard = receipts_lock if receipts_lock is not None else nullcontext()
+    with guard:
+        rec = dict(_unpack_receipt(record))
     printer_info = None
     queue = rec.get('queue')
     if queue and queue in queues:
@@ -906,7 +966,7 @@ def query_job_status(record, queues, logwatch=None):
                 requested=('printer-state', 'printer-state-reasons', 'printer-state-message', 'printer-is-accepting-jobs'),
                 timeout=1.5,
             )
-            if st < 0x0400:
+            if 0x0000 <= st <= 0x00ff:
                 _, printer_info = _build_printer_health(queue, queues[queue], pattrs, logwatch=logwatch)
         except (OSError, ValueError, http.client.HTTPException):
             printer_info = None
@@ -923,7 +983,7 @@ def query_job_status(record, queues, logwatch=None):
             user=rec['owner'],
             timeout=2.0,
         )
-        if st >= 0x0400:
+        if not (0x0000 <= st <= 0x00ff):
             if rec.get('terminal'):
                 return 200, rec['terminal']
             if st == 0x0406:
@@ -954,12 +1014,63 @@ def query_job_status(record, queues, logwatch=None):
             }
         payload = _build_job_status(rec, jattrs, printer_info=printer_info, logwatch=logwatch)
         if isinstance(record, dict) and payload['done']:
-            record['terminal'] = payload
+            with guard:
+                record['terminal'] = payload
         return 200, payload
     except (OSError, ValueError, http.client.HTTPException):
         if rec.get('terminal'):
             return 200, rec['terminal']
         return 503, {'job': rec['job'], 'state': 'unknown', 'done': False, 'message': '暂时无法读取任务状态，请稍后重试'}
+
+
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """并发受限的多线程 HTTP 服务：限制总线程与并发上传，并在异常日志中屏蔽客户端地址。"""
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 16
+
+    def __init__(self, server_address, RequestHandlerClass, max_requests=6, max_uploads=2):
+        self.req_slots = threading.BoundedSemaphore(max_requests)
+        self.upload_slots = threading.BoundedSemaphore(max_uploads)
+        self.receipts_lock = threading.Lock()
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request(self, request, client_address):
+        if not self.req_slots.acquire(blocking=False):
+            try:
+                body = json.dumps({'error': '服务繁忙，请稍后重试'}, ensure_ascii=False).encode('utf-8')
+                header = (
+                    b'HTTP/1.0 503 Service Unavailable\r\n'
+                    b'Content-Type: application/json\r\n'
+                    b'Connection: close\r\n'
+                    b'Cache-Control: no-store\r\n'
+                    + f'Content-Length: {len(body)}\r\n\r\n'.encode('ascii')
+                )
+                request.settimeout(2)
+                request.sendall(header + body)
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+
+        def _worker():
+            try:
+                self.process_request_thread(request, client_address)
+            finally:
+                self.req_slots.release()
+
+        try:
+            t = threading.Thread(target=_worker, daemon=self.daemon_threads)
+            t.start()
+        except BaseException:
+            self.req_slots.release()
+            self.shutdown_request(request)
+            raise
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        print('HTTP 请求处理异常', type(exc).__name__ if exc else 'UnknownError', file=sys.stderr)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -970,6 +1081,9 @@ class Handler(BaseHTTPRequestHandler):
     def setup(self):
         super().setup()
         self.connection.settimeout(15)
+
+    def _receipts_guard(self):
+        return getattr(self.server, 'receipts_lock', None) or nullcontext()
 
     def reply(self, code, payload, mime='application/json'):
         body = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode('utf-8')
@@ -988,14 +1102,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def job_status(self):
         ticket = self.headers.get('X-Print-Receipt', '')
-        raw = self.server.receipts.get(ticket)
-        if not raw:
-            return self.reply(403, {'message': '查询凭据无效或已过期'})
-        rec = _unpack_receipt(raw)
-        if rec['expires'] < time.monotonic():
-            self.server.receipts.pop(ticket, None)
-            return self.reply(403, {'message': '查询凭据已过期'})
-        code, payload = query_job_status(raw, self.server.queues, getattr(self.server, 'logwatch', None))
+        lock = getattr(self.server, 'receipts_lock', None)
+        with (lock or nullcontext()):
+            raw = self.server.receipts.get(ticket)
+            if not raw:
+                return self.reply(403, {'message': '查询凭据无效或已过期'})
+            rec = _unpack_receipt(raw)
+            if rec['expires'] < time.monotonic():
+                self.server.receipts.pop(ticket, None)
+                return self.reply(403, {'message': '查询凭据已过期'})
+        code, payload = query_job_status(
+            raw,
+            self.server.queues,
+            getattr(self.server, 'logwatch', None),
+            receipts_lock=lock,
+        )
         return self.reply(code, payload)
 
     def do_GET(self):
@@ -1021,13 +1142,15 @@ class Handler(BaseHTTPRequestHandler):
     def cancel(self):
         # 仅接受当前浏览器持有的随机凭据。任务编号及 CUPS 身份均取自服务端。
         ticket = self.headers.get('X-Print-Receipt', '')
-        raw = self.server.receipts.get(ticket)
-        if not raw:
-            return self.reply(403, {})
-        rec = _unpack_receipt(raw)
-        if rec['expires'] < time.monotonic():
-            self.server.receipts.pop(ticket, None)
-            return self.reply(403, {})
+        lock = getattr(self.server, 'receipts_lock', None)
+        with (lock or nullcontext()):
+            raw = self.server.receipts.get(ticket)
+            if not raw:
+                return self.reply(403, {})
+            rec = dict(_unpack_receipt(raw))
+            if rec['expires'] < time.monotonic():
+                self.server.receipts.pop(ticket, None)
+                return self.reply(403, {})
         owner, job = rec['owner'], rec['job']
         try:
             subprocess.run(['cancel', '-h', CUPS, '-U', owner, job], check=True,
@@ -1037,7 +1160,12 @@ class Handler(BaseHTTPRequestHandler):
             terminal = False
             queues = getattr(self.server, 'queues', {})
             if rec.get('queue') in queues and rec.get('job_id') is not None:
-                code, jstatus = query_job_status(raw, queues, getattr(self.server, 'logwatch', None))
+                code, jstatus = query_job_status(
+                    raw,
+                    queues,
+                    getattr(self.server, 'logwatch', None),
+                    receipts_lock=lock,
+                )
                 if code == 200:
                     terminal = bool(jstatus.get('done'))
                     detail.update({'state': jstatus.get('state'), 'message': jstatus.get('message'), 'done': terminal})
@@ -1048,11 +1176,13 @@ class Handler(BaseHTTPRequestHandler):
                     detail.update({'state': 'unknown', 'message': jstatus.get('message'), 'done': False})
                     return self.reply(503, detail)
             if terminal:
-                self.server.receipts.pop(ticket, None)
+                with (lock or nullcontext()):
+                    self.server.receipts.pop(ticket, None)
             return self.reply(409, detail)
         except (OSError, subprocess.TimeoutExpired):
             return self.reply(503, {})
-        self.server.receipts.pop(ticket, None)
+        with (lock or nullcontext()):
+            self.server.receipts.pop(ticket, None)
         return self.reply(200, {'job': job})
 
     def do_POST(self):
@@ -1074,6 +1204,8 @@ class Handler(BaseHTTPRequestHandler):
         length = self.headers['Content-Length'].strip()
         if not re.fullmatch(r'[0-9]+', length):
             return self.reply(400, {})
+        if len(length) > 12:
+            return self.reply(413 if length.lstrip('0') else 400, {})
         size = int(length)
         if size == 0:
             return self.reply(400, {})
@@ -1082,12 +1214,21 @@ class Handler(BaseHTTPRequestHandler):
         declared = self.headers.get_content_type() if self.headers.get('Content-Type') else None
         if len(self.headers.get_all('Content-Type', [])) > 1:
             return self.reply(400, {})
-        deadline = time.monotonic() + 30
-        prefix = self.rfile.read(min(8, size))
-        mime = document_type(declared, prefix)
-        if not mime:
-            return self.reply(415, {})
+        upload_slots = getattr(self.server, 'upload_slots', None)
+        if upload_slots is not None and not upload_slots.acquire(blocking=False):
+            return self.reply(503, {'error': '当前正在处理其他打印任务，请稍后重试'})
         try:
+            deadline = time.monotonic() + 30
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return self.reply(408, {})
+            self.connection.settimeout(min(15.0, left))
+            prefix = self.rfile.read(min(8, size))
+            if time.monotonic() >= deadline:
+                return self.reply(408, {})
+            mime = document_type(declared, prefix)
+            if not mime:
+                return self.reply(415, {})
             if shutil.disk_usage(JOBS).free < 256 * 1024 * 1024:
                 return self.reply(507, {'error': '外置打印盘可用空间不足 256 MiB'})
             logwatch = getattr(self.server, 'logwatch', None)
@@ -1108,11 +1249,15 @@ class Handler(BaseHTTPRequestHandler):
                         return self.reply(408, {})
                     self.connection.settimeout(min(15.0, left))
                     part = self.rfile.read(min(65536, remaining))
+                    if time.monotonic() >= deadline:
+                        return self.reply(408, {})
                     if not part:
                         return self.reply(400, {})
                     spool.write(part)
                     remaining -= len(part)
                 spool.flush()
+                if time.monotonic() >= deadline:
+                    return self.reply(408, {})
                 # 网页任务不能共享系统账户 lp 作为取消身份。
                 owner = 'web-' + uuid.uuid4().hex
                 job = subprocess.run(['lp', '-h', CUPS, '-U', owner, '-d', match[1], '-n', match[2],
@@ -1125,22 +1270,23 @@ class Handler(BaseHTTPRequestHandler):
                 job_name, queue_name, job_id = ident[0], ident[1], int(ident[2])
                 if logwatch:
                     logwatch.register_job(job_id, queue_name)
-                tickets = self.server.receipts
-                now = time.monotonic()
-                for key in list(tickets):
-                    if _unpack_receipt(tickets[key])['expires'] < now:
-                        del tickets[key]
-                if len(tickets) >= 32:
-                    del tickets[next(iter(tickets))]
-                ticket = uuid.uuid4().hex
-                tickets[ticket] = {
-                    'expires': now + 300,
-                    'owner': owner,
-                    'job': job_name,
-                    'queue': queue_name,
-                    'job_id': job_id,
-                    'terminal': None,
-                }
+                with self._receipts_guard():
+                    tickets = self.server.receipts
+                    now = time.monotonic()
+                    for key in list(tickets):
+                        if _unpack_receipt(tickets[key])['expires'] < now:
+                            del tickets[key]
+                    if len(tickets) >= 32:
+                        del tickets[next(iter(tickets))]
+                    ticket = uuid.uuid4().hex
+                    tickets[ticket] = {
+                        'expires': now + 300,
+                        'owner': owner,
+                        'job': job_name,
+                        'queue': queue_name,
+                        'job_id': job_id,
+                        'terminal': None,
+                    }
                 return self.reply(202, {'job': job_name, 'receipt': ticket, 'summary': opts_summary})
         except TimeoutError:
             return self.reply(408, {})
@@ -1152,6 +1298,9 @@ class Handler(BaseHTTPRequestHandler):
         except (subprocess.SubprocessError, OSError) as error:
             print('打印提交异常', type(error).__name__, file=sys.stderr)
             return self.reply(503, {'error': '打印服务异常，请检查队列状态'})
+        finally:
+            if upload_slots is not None:
+                upload_slots.release()
 
 
 def main():
@@ -1176,12 +1325,13 @@ def main():
     def terminate(*_):
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, terminate)
+    threading.stack_size(512 * 1024)
     logwatch = CupsLogWatch()
     cups = subprocess.Popen(args + ['-f'], stderr=subprocess.PIPE, start_new_session=True)
     watcher = threading.Thread(target=logwatch.pump, args=(cups.stderr,), daemon=True)
     watcher.start()
     try:
-        with HTTPServer((address, 8632), Handler) as web:
+        with BoundedThreadingHTTPServer((address, 8632), Handler, max_requests=6, max_uploads=2) as web:
             web.receipts = {}
             web.queues = queues
             web.logwatch = logwatch
