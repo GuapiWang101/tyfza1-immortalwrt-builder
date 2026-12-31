@@ -10,8 +10,25 @@ const paperTypeSel = byId('paper-type'), fitCheck = byId('fit'), ecoCheck = byId
 const ecoWrap = byId('economode-wrap'), qualityWarn = byId('quality-warn'), optNote = byId('opt-note');
 const copiesSel = byId('copies');
 let busy = false, valid = false, mime = '', receipt = '', pollTimer = null, pollStopAt = 0;
-let jobGen = 0, pollAbort = null;
+let jobGen = 0, pollAbort = null, healthSeq = 0, healthAbort = null;
 let printerOptions = {}, lastOptModel = '';
+
+function withTimeout(timeoutMs, externalSignal) {
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener('abort', onAbort, { once: true });
+  }
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  return {
+    signal: controller.signal,
+    done() {
+      clearTimeout(timer);
+      if (externalSignal) externalSignal.removeEventListener('abort', onAbort);
+    },
+  };
+}
 
 function fillSelect(sel, choices, preferred, fallback) {
   const list = Array.isArray(choices) ? choices : [];
@@ -255,21 +272,22 @@ async function pollJob() {
   const myGen = jobGen;
   const myReceipt = receipt;
   const controller = new AbortController();
+  const reqTimeout = withTimeout(6000, controller.signal);
   pollAbort = controller;
   try {
     const r = await fetch('/api/job', {
       cache: 'no-store',
       headers: {'X-Print-Receipt': myReceipt},
-      signal: controller.signal
+      signal: reqTimeout.signal
     });
-    if (myGen !== jobGen || receipt !== myReceipt) return;
+    if (myGen !== jobGen || receipt !== myReceipt || controller.signal.aborted) return;
     if (r.status === 403 || r.status === 404) {
       let msg = r.status === 404 ? '任务记录已过期，请直接核对打印机。' : '查询凭据已过期，请直接核对打印机。';
       try {
         const body = await r.json();
-        if (myGen !== jobGen || receipt !== myReceipt) return;
         if (body && body.message) msg = body.message;
       } catch {}
+      if (myGen !== jobGen || receipt !== myReceipt || controller.signal.aborted) return;
       stopPoll();
       receipt = '';
       cancel.hidden = true;
@@ -279,17 +297,18 @@ async function pollJob() {
     }
     if (r.ok) {
       const data = await r.json();
-      if (myGen !== jobGen || receipt !== myReceipt) return;
+      if (myGen !== jobGen || receipt !== myReceipt || controller.signal.aborted) return;
       showJobPayload(data);
       if (data.done) return;
     }
   } catch (err) {
-    if (err && err.name === 'AbortError') return;
-    // 瞬时网络抖动允许继续下一次查询
+    if (controller.signal.aborted) return;
+    // 瞬时网络抖动或单次超时允许继续下一次查询
   } finally {
+    reqTimeout.done();
     if (pollAbort === controller) pollAbort = null;
   }
-  if (myGen === jobGen && receipt === myReceipt) {
+  if (myGen === jobGen && receipt === myReceipt && !controller.signal.aborted) {
     if (Date.now() < pollStopAt) {
       pollTimer = setTimeout(pollJob, 2500);
     } else {
@@ -309,12 +328,15 @@ cancel.onclick = async () => {
   if (busy || !receipt) return;
   const myGen = jobGen;
   const myReceipt = receipt;
+  const reqTimeout = withTimeout(10000);
   busy = cancel.disabled = true;
   update();
   try {
-    const r = await fetch('/api/cancel', {method:'POST', headers:{
-      'X-Print-Request':'local', 'X-Print-Receipt': myReceipt
-    }});
+    const r = await fetch('/api/cancel', {
+      method: 'POST',
+      headers: {'X-Print-Request': 'local', 'X-Print-Receipt': myReceipt},
+      signal: reqTimeout.signal,
+    });
     if (myGen !== jobGen || receipt !== myReceipt) return;
     if (r.ok) {
       stopPoll();
@@ -326,9 +348,9 @@ cancel.onclick = async () => {
       let msg = '未能取消，任务可能已完成或撤销权限已过期。';
       try {
         body = await r.json();
-        if (myGen !== jobGen || receipt !== myReceipt) return;
         if (body && body.message) msg = '未能取消：' + body.message;
       } catch {}
+      if (myGen !== jobGen || receipt !== myReceipt) return;
       announce('result', msg, 'error');
       const shouldClear = r.status === 403 || r.status === 404 || (r.status === 409 && body && body.done === true);
       if (shouldClear) {
@@ -339,9 +361,10 @@ cancel.onclick = async () => {
     }
   } catch {
     if (myGen !== jobGen || receipt !== myReceipt) return;
-    announce('result','连接中断，取消结果未知，请核对打印机。','error');
+    announce('result','连接中断或超时，取消结果未知，请核对打印机。','error');
   } finally {
-    busy = cancel.disabled = false;
+    reqTimeout.done();
+    busy = false;
     update();
   }
 };
@@ -379,14 +402,21 @@ function update() {
 }
 
 async function queues(keepDiag = false) {
+  const mySeq = ++healthSeq;
+  if (healthAbort) healthAbort.abort();
+  const controller = new AbortController();
+  const reqTimeout = withTimeout(8000, controller.signal);
+  healthAbort = controller;
   refresh.disabled = true;
   choices.forEach(r => { r.disabled = true; });
   update();
   announce('connection', '正在获取打印队列…');
   try {
-    const response = await fetch('/api/health', {cache:'no-store'});
+    const response = await fetch('/api/health', { cache: 'no-store', signal: reqTimeout.signal });
+    if (mySeq !== healthSeq || controller.signal.aborted) return;
     let data = null;
     try { data = await response.json(); } catch {}
+    if (mySeq !== healthSeq || controller.signal.aborted) return;
     if (!data) throw Error('offline');
     const available = Array.isArray(data.queues) ? data.queues : [];
     const printers = data.printers || {};
@@ -415,15 +445,20 @@ async function queues(keepDiag = false) {
     } else {
       announce('connection', ready.length + ' 个队列可接收任务', 'success');
     }
-  } catch {
+  } catch (err) {
+    if (mySeq !== healthSeq || controller.signal.aborted) return;
     printerOptions = {};
     syncOptions();
     renderPrinters({});
     if (!keepDiag) setDiag([], false);
     announce('connection', '未连接到打印服务，请检查设备后刷新。', 'error');
   } finally {
-    refresh.disabled = false;
-    update();
+    reqTimeout.done();
+    if (healthAbort === controller) healthAbort = null;
+    if (mySeq === healthSeq) {
+      refresh.disabled = busy;
+      update();
+    }
   }
 }
 
@@ -470,30 +505,39 @@ document.querySelector('form').onsubmit = async e => {
   if (send.disabled || busy) return;
   const model = selected().value, f = file.files[0];
   const qs = buildPrintQuery(model);
+  const reqTimeout = withTimeout(65000);
   busy = true;
-  jobGen += 1;
-  stopPoll();
-  receipt = '';
-  cancel.hidden = true;
   [refresh, file, copiesSel, byId('devices'), paperSize, colorSel, qualitySel, paperTypeSel, fitCheck, ecoCheck].forEach(c => { c.disabled = true; });
   announce('result','正在提交，请勿重复操作…');
   update();
   try {
     const r = await fetch('/api/print/' + model + '/' + copiesSel.value + qs, {
-      method:'POST',headers:{'X-Print-Request':'local','Content-Type':mime},body:f
+      method: 'POST',
+      headers: {'X-Print-Request': 'local', 'Content-Type': mime},
+      body: f,
+      signal: reqTimeout.signal,
     });
     if (r.status === 202) {
-      const {job, receipt: issued, summary} = await r.json();
-      receipt = issued || '';
+      const payload = await r.json().catch(() => ({}));
+      const job = payload && payload.job ? payload.job : '';
+      const issued = payload && payload.receipt ? payload.receipt : '';
+      const summary = payload && payload.summary ? payload.summary : '';
+      setDiag([], false);
+      jobGen += 1;
+      stopPoll();
+      receipt = issued;
       cancel.hidden = !receipt;
-      cancel.textContent = '取消任务 ' + job;
+      cancel.textContent = job ? ('取消任务 ' + job) : '取消任务';
       file.value = '';
       resetFile();
-      const tail = summary ? '（' + summary + '）' : '';
-      announce('result','已进入队列 ' + job + tail + '，正在跟踪打印状态…','success');
+      const tail = summary ? ('（' + summary + '）') : '';
+      const label = job || '（未返回编号）';
       if (receipt) {
+        announce('result', '已进入队列 ' + label + tail + '，正在跟踪打印状态…', 'success');
         pollStopAt = Date.now() + 300000;
         pollTimer = setTimeout(pollJob, 1500);
+      } else {
+        announce('result', '已进入队列 ' + label + tail + '，服务未返回跟踪凭据，请直接核对打印机。', 'warn');
       }
     } else {
       let serverMsg = '';
@@ -513,10 +557,12 @@ document.querySelector('form').onsubmit = async e => {
       if (r.status === 503) queues(true);
     }
   } catch {
-    announce('result','连接中断，任务结果未知。请先检查打印机再决定是否重试。','error');
+    announce('result','连接中断或超时，任务结果未知。请先检查打印机再决定是否重试。','error');
   } finally {
+    reqTimeout.done();
     busy = false;
-    [refresh, file, byId('devices')].forEach(c => { c.disabled = false; });
+    [file, byId('devices')].forEach(c => { c.disabled = false; });
+    refresh.disabled = !!healthAbort;
     update();
   }
 };
