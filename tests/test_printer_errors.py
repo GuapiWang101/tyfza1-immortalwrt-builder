@@ -40,6 +40,12 @@ class PrinterErrorReportingTest(unittest.TestCase):
         cfg = (APP / 'cupsd.conf').read_text(encoding='utf-8')
         self.assertIn('PreserveJobHistory 120', cfg)
         self.assertIn('PreserveJobFiles No', cfg)
+        for header in ('<Location /admin>', '<Limit CUPS-Get-Document Cancel-Jobs Cancel-My-Jobs>', '<Limit All>'):
+            self.assertIn(header, cfg)
+            block = cfg.split(header, 1)[1].split('</', 1)[0]
+            self.assertIn('AuthType Basic', block)
+            self.assertIn('Require user @SYSTEM', block)
+            self.assertIn('Deny from all', block)
 
     def test_ipp_parse_multivalue_and_bounds(self):
         raw = build_ipp_response(0x0000, [
