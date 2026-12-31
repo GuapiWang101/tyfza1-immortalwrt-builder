@@ -29,6 +29,11 @@ def verify_root(read, listing):
             b"ErrorLog syslog" in read("etc/cups/cups-files.conf"), "CUPS 默认策略不符")
     require(b"allow-interfaces=br-lan" in read("etc/avahi/avahi-daemon.conf"), "发现范围不符")
     require(b"driver_only" in read("usr/sbin/ty-print"), "缺少打印机能力保护")
+    ty_mobile = read("usr/sbin/ty-mobile")
+    require(b"flock -w" not in ty_mobile and b"flock -n 8" in ty_mobile,
+            "ty-mobile 使用了 BusyBox 不支持的 flock -w 或缺少 flock -n 锁循环")
+    require(b"ports.json" in ty_mobile, "ty-mobile 缺少宿主机 ports.json 状态同步逻辑")
+    require(b"[-sxun]" in read("bin/busybox"), "BusyBox 未启用兼容的 flock -n 支持")
     require(b"procd_set_param respawn" in read("etc/init.d/ty-logs"), "缺少日志恢复")
     require(b"ty-storage ready data" in read("etc/init.d/ksmbd"), "共享缺少挂载校验")
     require(b"br-lan" in read("etc/init.d/wsdd2"), "发现服务缺少接口限制")
