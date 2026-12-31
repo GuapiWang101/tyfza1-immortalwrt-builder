@@ -100,6 +100,10 @@ cleanup() {
 		fi
 	done
 	notify_avahi
+	if [ -n "${port_mon:-}" ] && kill -0 "$port_mon" 2>/dev/null; then
+		kill -TERM "$port_mon" 2>/dev/null || true
+		wait "$port_mon" 2>/dev/null || true
+	fi
 	if [ -n "$child" ] && kill -0 "$child" 2>/dev/null; then
 		kill -TERM "$child" || logger -t ty-mobile '进程已退出'
 		wait "$child" || logger -t ty-mobile '服务异常终止'
@@ -123,19 +127,44 @@ cleanup() {
 	fi
 	rmdir "$root" || logger -t ty-mobile '挂载点仍占用'
 }
+write_ports() {
+	local out="$1" tmp
+	[ -r /proc/net/tcp ] || return 0
+	tmp=$(mktemp "${out}.XXXXXX") || return 0
+	awk '
+		NR>1 && $4=="0A" {
+			split($2, a, ":")
+			ip = toupper(a[1])
+			p = toupper(a[2])
+			if (ip == "00000000" || ip == "0100007F") listen[p] = 1
+		}
+		END {
+			printf "{\"9100\":%s,\"9101\":%s,\"9102\":%s}\n",
+				(listen["238C"] ? "true" : "false"),
+				(listen["238D"] ? "true" : "false"),
+				(listen["238E"] ? "true" : "false")
+		}
+	' /proc/net/tcp > "$tmp" || { rm -f "$tmp"; return 0; }
+	chmod 0644 "$tmp" && mv -f "$tmp" "$out" || rm -f "$tmp"
+}
 run() {
-	local role="$1" addr="$2" e="$3" b="$4" i dev digest
+	local role="$1" addr="$2" e="$3" b="$4" i dev digest code
 	settings "$role" "$e" "$b"
 	printf '%s\n' "$addr" | awk -F. 'NF!=4 {exit 1} {for(i=1;i<=4;i++) if ($i !~ /^[0-9]+$/ || $i>255) exit 1}' || usage
 	umask 077
 	exec 8>/var/lock/ty-mobile.lock
-	flock -w 22 8 || { echo '上一个实例尚未退出' >&2; return 1; }
+	i=0
+	until flock -n 8; do
+		[ "$i" -lt 22 ] || { echo '上一个实例尚未退出' >&2; return 1; }
+		i=$((i + 1))
+		sleep 1
+	done
 	disk_check "$role"
 	bound_role=$role
 	volume=$(volume_id)
 	[ -n "$volume" ] || return 1
 	root=$(mktemp -d /tmp/run/ty-root.XXXXXX)
-	child='' loopdev='' spool=''
+	child='' port_mon='' loopdev='' spool=''
 	trap cleanup EXIT
 	trap 'exit 0' TERM INT
 	loopdev=$(losetup --find --show --read-only "$image")
@@ -155,6 +184,7 @@ run() {
 	mkdir "$spool/jobs" "$spool/jobs/tmp"
 	printf 'ty-mobile-v1:%s\n' "${spool##*/}" > "$spool/.ty-managed-v1"
 	chown 7:7 "$spool/jobs" "$spool/jobs/tmp"
+	write_ports "$spool/jobs/ports.json"
 	/usr/bin/mount -o bind "$spool/jobs" "$root/jobs"
 	/usr/bin/mount -o bind "$spool/jobs/tmp" "$root/tmp"
 	set --
@@ -162,8 +192,25 @@ run() {
 	if [ "$b" != - ]; then set -- "$@" "brother=$b"; fi
 	chroot "$root" /usr/bin/python3 -IB /opt/print/main.py "$addr" "$@" 8>&- &
 	child=$!
+	(
+		trap 'exit 0' TERM INT
+		while kill -0 "$child" 2>/dev/null; do
+			same_volume 2>/dev/null && write_ports "$spool/jobs/ports.json"
+			sleep 2
+		done
+	) 8>&- &
+	port_mon=$!
 	i=0
-	until curl --noproxy '*' -fs --max-time 2 "http://$addr:8632/api/health" >/dev/null; do
+	while :; do
+		probe=$(curl --noproxy '*' -sS --max-time 2 -w '\n%{http_code}' "http://$addr:8632/api/health" 2>/dev/null) || probe=''
+		code=$(printf '%s\n' "$probe" | tail -n 1)
+		case "$code" in
+			200|503)
+				case "$probe" in
+					*'"printers"'*) break;;
+				esac
+				;;
+		esac
 		kill -0 "$child" && [ "$i" -lt 18 ] || { echo '手机打印服务未就绪' >&2; return 1; }
 		i=$((i + 1))
 		sleep 1
@@ -173,7 +220,11 @@ run() {
 		ln -sf "/usr/share/ty-mobile/$q.service" "/var/run/ty-$q.service"
 	done
 	notify_avahi
-	logger -t ty-mobile '手机打印服务已就绪'
+	if [ "$code" = 200 ]; then
+		logger -t ty-mobile '手机打印服务已就绪'
+	else
+		logger -t ty-mobile '手机打印诊断服务已启动（部分或全部队列当前异常）'
+	fi
 	wait "$child"
 	child=''
 }
