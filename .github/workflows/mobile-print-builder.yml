@@ -42,6 +42,13 @@ jobs:
           ls -lh "$OUT"
           cat "$OUT/ty-mobile.sqfs.sha256"
 
+      - name: Verify print options against built PPD & UIConstraints
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          TY_MOBILE_SQFS="$RUNNER_TEMP/ty-mobile-out/ty-mobile.sqfs" \
+            python3 -B -m unittest tests/test_print_options.py -v
+
       - name: Smoke test ARM64 container (offline)
         run: |
           set -euo pipefail
@@ -102,6 +109,7 @@ jobs:
               assert r.status == 200 and sorted(body["queues"]) == ["brother", "epson"], (r.status, body)
               assert body["printers"]["brother"]["options"]["color"]["locked"] is True
               assert body["printers"]["epson"]["options"]["color"]["locked"] is False
+              assert body["printers"]["brother"]["ready"] is True
               print("OK: online 200 + options verified:", sorted(body["queues"]))
               c = http.client.HTTPConnection("127.0.0.2", 8632, timeout=5)
               c.request("POST", "/api/print/brother/1?color=color", b"%PDF-1.4\n", {"Content-Type": "application/pdf", "X-Print-Request": "local"})
@@ -110,6 +118,13 @@ jobs:
               c.close()
               assert r.status == 400 and bad.get("error"), (r.status, bad)
               print("OK: invalid print option 400 verified:", bad)
+              c = http.client.HTTPConnection("127.0.0.2", 8632, timeout=5)
+              c.request("POST", "/api/print/epson/1?paper_type=ENV&paper_size=T4X6FULL", b"%PDF-1.4\n", {"Content-Type": "application/pdf", "X-Print-Request": "local"})
+              r = c.getresponse()
+              bad2 = json.loads(r.read().decode("utf-8"))
+              c.close()
+              assert r.status == 400 and bad2.get("error"), (r.status, bad2)
+              print("OK: UIConstraint ENV+T4X6FULL 400 verified:", bad2)
           finally:
               s0.close(); s1.close()
           '
