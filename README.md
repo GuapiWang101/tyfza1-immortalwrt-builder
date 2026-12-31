@@ -4,12 +4,13 @@
 
 默认使用 [`crysister/rtl9617c-immortalwrt`](https://github.com/crysister/rtl9617c-immortalwrt)（ImmortalWrt 树，默认分支 `master`）作为编译源码，同时兼容切换至上游 [`lyq1996/rtl9617c-openwrt`](https://github.com/lyq1996/rtl9617c-openwrt)（原生 OpenWrt，分支 `refactor`）；两者均已内置 [`crysister/rtl9617c-packages`](https://github.com/crysister/rtl9617c-packages) 聚合源。本仓库在保留 RTL9617C 全套原生硬件卸载的基础上，内置 frpc、zerotier、UPnP 等常用插件（不预置第三方 IPTV 频道列表），并按机型硬件能力裁剪 WiFi / FXS / FTTR 功能包，与 Airoha AN758x 仓库（[`jsntit/Actions-OpenWrt-Pon`](https://github.com/jsntit/Actions-OpenWrt-Pon)）完全解耦，独立享有 10 GB Actions 缓存与独立 Release 管理。
 
-一共三个 workflow，各管一件事：
+一共四个 workflow，各管一件事：
 
 | Workflow | 干什么 | 什么时候用 |
 |---|---|---|
 | **Toolchain Builder** | 只编工具链（约 20~40 分钟），结果存进缓存 | 上游升了 GCC / 改了 `toolchain/`，或者想提前把工具链准备好 |
 | **RTL9617C OpenWrt Builder** | 编固件并发布 Release（tag 前缀 `rtl9617c-`） | 仅手动触发（`workflow_dispatch`）或外部事件（`repository_dispatch`），push 不会自动触发 |
+| **Mobile Print Package Builder** | 在 ARM64 QEMU 中构建外置 `ty-mobile.sqfs` 并运行离线 smoke 测试 | 更新 `mobile-print/` 后手动触发，再将新校验值写入 `files/etc/ty-mobile.sha256` |
 | **Update Checker** | 每 6 小时自动检查 `lyq1996/rtl9617c-openwrt@refactor` 新提交并提醒（不自动触发构建） | 自动巡检或手动检查上游更新 |
 
 工具链编一次可以一直复用，固件构建会自动跳过那一段。两者通过**工具链指纹**（`.github/scripts/toolchain-fingerprint.sh`）对上同一份缓存。
@@ -48,7 +49,7 @@
 
 ## 支持机型表
 
-均采用 `rtl9617c/generic` + `PER_DEVICE_ROOTFS=y`，构建系统会按机型自动合入 `target/linux/rtl9617c/image/Makefile` 中定义的专属驱动包：
+均采用 `taurus/generic`（上游 2026-12-22 由 `rtl9617c/generic` 重命名）+ `PER_DEVICE_ROOTFS=y`，构建系统会按机型自动合入 `target/linux/taurus/image/Makefile`（或旧版 `rtl9617c`）中定义的专属驱动包：
 
 | `profile` | 型号 | 硬件与专属包说明 |
 |---|---|---|
@@ -93,7 +94,7 @@
 
 - **已自带**：内核 `rtl9617c-fe` 硬件组播转发、PE 协处理器 IPTV 组播直发、`luci-app-rtl9617c-pon` 内置「IPTV & 组播」页面（查看 OLT 组播通道、开关网桥 IGMP snooping / querier）。构建时由 `diy-part2.sh` 无条件移除 `files/www/iptv.m3u8`（含上游自带版本），固件不包含预置第三方 `/www/iptv.m3u8` 频道列表。
 - **IPTV v2 融合套件**：`luci-app-rtl9617c-iptv-v2`（上游 2026-12-10 新增）集成 PE 0-CPU M2U 多播保活 + `rtl9617c-iptv-msd`（FCC 快速换台 / RTSP 转 HTTP 单播）。默认的 `WITH_RTP2HTTPD` 可选依赖已显式关闭——`rtp2httpd` 只在 ImmortalWrt packages feed 存在，`lyq1996` 原生源码的官方 feed 没有，为保证两种源码都能编译，保持关闭。
-- **未默认预装**：不包含 `udpxy` / `luci-app-udpxy` 和 `igmpproxy`；如有需要可在 `configs/rtl9617c.config` 中追加对应包（官方 OpenWrt feeds 均有提供）。
+- **组播代理说明**：本仓库配置不显式勾选 `udpxy` / `luci-app-udpxy` 和 `igmpproxy`，但 `crysister/rtl9617c-immortalwrt` 上游依赖链可能会预装 `udpxy`（默认不启用）。
 
 ---
 
@@ -123,7 +124,7 @@
 |---|---|
 | 时区 | 修改为 **Asia/Shanghai (`CST-8`)** |
 | IPTV 列表 | 构建时无条件移除 `files/www/iptv.m3u8`（固件不含预置第三方频道列表） |
-| 默认 LAN / 主机名 / 版本号 | 保持上游默认（`192.168.1.1` / `OpenWrt`） |
+| 默认 LAN / 主机名 / 版本号 | 保持上游默认（`192.168.1.1` / 默认源为 `ImmortalWrt`，`lyq1996` 源为 `OpenWrt`） |
 | CPU 默认频率 | 遵循上游首启脚本默认锁定 **1000 MHz**（稳定性优先，可在 LuCI 中按需调整 OPP 档位） |
 
 ### 2. RTL9617C 专属宿主机工具链依赖（已在 `build-env` 自动配置）
