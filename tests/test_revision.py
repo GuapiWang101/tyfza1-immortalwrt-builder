@@ -300,6 +300,128 @@ mock_service() {
         self.assertIn('ports.json', script)
         self.assertFalse((ROOT / 'files/www/iptv.m3u8').exists())
 
+    def test_rc6_avahi_sync_and_stable_instance(self):
+        script = (ROOT / 'files/usr/sbin/ty-mobile').read_text()
+        funcs = script[script.index('parse_ready_queues() {'):script.index('volume_id() {')]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / 'run').mkdir()
+            (root / 'share').mkdir()
+            (root / 'share/epson.service').write_text('e')
+            (root / 'share/brother.service').write_text('b')
+            patched = (
+                funcs
+                .replace('/var/run/', str(root / 'run') + '/')
+                .replace('/usr/share/ty-mobile/', str(root / 'share') + '/')
+                .replace('notify_avahi', 'echo RELOAD')
+            )
+            cmd = patched + '''
+sync_avahi '{"queues":["epson"]}' 200 "epson brother"
+echo "E=$( [ -L ''' + str(root / 'run/ty-epson.service') + ''' ] && echo 1 || echo 0 ) B=$( [ -L ''' + str(root / 'run/ty-brother.service') + ''' ] && echo 1 || echo 0 )"
+sync_avahi '{"queues":["epson"]}' 200 "epson brother"
+echo "SECOND_DONE"
+sync_avahi '{"queues":["epson","brother"]}' 503 "epson brother"
+echo "AFTER503_E=$( [ -L ''' + str(root / 'run/ty-epson.service') + ''' ] && echo 1 || echo 0 )"
+sync_avahi '{"queues":["brother","epson"]}' 200 "brother"
+echo "FILTER_E=$( [ -L ''' + str(root / 'run/ty-epson.service') + ''' ] && echo 1 || echo 0 ) B=$( [ -L ''' + str(root / 'run/ty-brother.service') + ''' ] && echo 1 || echo 0 )"
+'''
+            proc = subprocess.run(['sh', '-s'], input=cmd, text=True, check=True, capture_output=True)
+            lines = proc.stdout.strip().splitlines()
+            self.assertEqual(lines, ['RELOAD', 'E=1 B=0', 'SECOND_DONE', 'RELOAD', 'AFTER503_E=0', 'RELOAD', 'FILTER_E=0 B=1'])
+
+        init_s = (ROOT / 'files/etc/init.d/ty-mobile').read_text()
+        self.assertNotIn('ty-mobile detect', init_s)
+        self.assertIn('uci -q get ty_mobile.main.epson', init_s)
+        self.assertIn('uci -q get ty_mobile.main.brother', init_s)
+
+        ty_print = (ROOT / 'files/usr/sbin/ty-print').read_text()
+        self.assertIn('/etc/init.d/ty-mobile running', ty_print)
+        self.assertIn('host_cups_running()', ty_print)
+        self.assertIn('/jobs/etc/cupsd.conf', ty_print)
+        self.assertNotIn('pidof cupsd >/dev/null', ty_print)
+
+        # 行为级验证 host_cups_running() 忽略 chroot cupsd、命中宿主机 cupsd
+        hcr_func = ty_print[ty_print.index('host_cups_running() {'):ty_print.index('cups_ready() {')]
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_root = Path(tmp).resolve()
+            for pid, target, cmdline in [
+                ('101', '/tmp/run/ty-root.abc', b'/usr/sbin/cupsd\x00-c\x00/jobs/etc/cupsd.conf\x00'),
+                ('102', '/', b'/usr/sbin/cupsd\x00-c\x00/jobs/etc/cupsd.conf\x00'),
+                ('103', '/', b'/usr/sbin/cupsd\x00-c\x00/etc/cups/cupsd.conf\x00'),
+            ]:
+                pdir = proc_root / pid
+                pdir.mkdir()
+                (pdir / 'root').symlink_to(target)
+                (pdir / 'cmdline').write_bytes(cmdline)
+            patched_hcr = hcr_func.replace('/proc/', str(proc_root) + '/')
+            for pids, expect_rc in [('101', 1), ('102', 1), ('101 102', 1), ('101 103', 0)]:
+                res = subprocess.run(
+                    ['sh', '-s'],
+                    input=f'pidof() {{ echo "{pids}"; }}\n{patched_hcr}\nhost_cups_running\n',
+                    text=True, capture_output=True,
+                )
+                self.assertEqual(res.returncode, expect_rc, f'pids={pids}')
+
+    def test_rc6_ty_storage_lock_and_rollback(self):
+        storage = (ROOT / 'files/usr/libexec/ty-storage').read_text()
+        self.assertIn('/var/lock/ty-disks.lock', storage)
+        self.assertIn('flock -x 8', storage)
+        self.assertIn('rollback_bind', storage)
+        self.assertIn('exec 8>&-', storage)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / 'cfg').mkdir()
+            (root / 'cfg/fstab').write_text('')
+            (root / 'lock').mkdir()
+            (root / 'mounts').write_text('')
+            patched = (
+                storage
+                .replace('/tmp/run/ty-usb', str(root / 'usb'))
+                .replace('/var/lock', str(root / 'lock'))
+                .replace('/etc/config/fstab', str(root / 'cfg/fstab'))
+                .replace('/usr/bin/umount', 'echo UMOUNT')
+                .replace('/etc/init.d/ty-logs restart', 'echo LOGS_RESTART')
+                .replace('is_block() { [ -b "$1" ]; }', 'is_block() { [ -n "$1" ]; }')
+                .replace('mounts() { cat /proc/mounts; }', f'mounts() {{ cat "{root}/mounts"; }}')
+            )
+            preamble = f'''
+flock() {{ return 0; }}
+block() {{
+    if [ "$1" = info ]; then
+        echo '/dev/sda1: UUID="1234-5678" TYPE="ext4"'
+    elif [ "$1" = mount ]; then
+        echo '/dev/sda1 {root}/usb/data ext4 ro 0 0' > "{root}/mounts"
+        return 0
+    fi
+}}
+uci() {{ echo "UCI:$*"; if [ "$1" = "-q" ] && [ "$2" = get ]; then return 1; fi; }}
+'''
+            proc = subprocess.run(
+                ['sh', '-s', 'disk', 'data', '1234-5678'],
+                input=preamble + patched,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn(f'UMOUNT {root}/usb/data', proc.stdout)
+            self.assertIn('UCI:-q delete fstab.ty_data', proc.stdout)
+            self.assertIn('UCI:commit fstab', proc.stdout)
+            self.assertNotIn('LOGS_RESTART', proc.stdout)
+
+    def test_rc6_fw_trailer_validation(self):
+        meta = json.dumps({'supported_devices': ['tianyi,tyfza1-2p5g']}).encode('utf-8')
+        hdr = b'\x00' * 8 + meta
+        body = b'FITDATA' * 10 + hdr
+        crc = (zlib.crc32(body) ^ 0xffffffff) & 0xffffffff
+        trailer = struct.pack('>4sIB3sI', b'FWx0', crc, 1, b'\x00\x00\x00', len(hdr) + 16)
+        good = body + trailer
+        release.verify_fw_trailer(good, 'tianyi,tyfza1-2p5g')
+        with self.assertRaises(ValueError):
+            release.verify_fw_trailer(good, 'other,board')
+        bad_crc = body + struct.pack('>4sIB3sI', b'FWx0', crc ^ 1, 1, b'\x00\x00\x00', len(hdr) + 16)
+        with self.assertRaisesRegex(ValueError, 'CRC32'):
+            release.verify_fw_trailer(bad_crc, 'tianyi,tyfza1-2p5g')
+
 
 if __name__ == '__main__':
     unittest.main()
