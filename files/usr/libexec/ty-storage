@@ -41,11 +41,14 @@ check_fstab() {
 	done
 }
 bind_disk() {
-	local role="$1" uuid="$2" dev options gid uid
+	local role="$1" uuid="$2" dev options gid uid mounted
 	valid_role "$role" && valid_uuid "$uuid" || return 1
+	mkdir -p /var/lock
+	exec 8>/var/lock/ty-disks.lock
+	flock -x 8
 	dev=$(block info | awk -v u="$uuid" 'index($0, " UUID=\"" u "\"") && $1 ~ /^\/dev\/sd[a-z]+[0-9]*:$/ {sub(/:$/, "", $1);print $1}')
 	is_block "$dev" || { echo '找不到唯一的 USB 文件系统' >&2; return 1; }
-	if awk -v d="$dev" -v t="$base/$role" '$1==d || $2==t {seen=1} END{exit !seen}' /proc/mounts; then
+	if mounts | awk -v d="$dev" -v t="$base/$role" '$1==d || $2==t {seen=1} END{exit !seen}'; then
 		echo '分区或目标已挂载，请检查现有配置' >&2; return 1
 	fi
 	check_fstab "$uuid" "$role" "$dev" || return 1
@@ -70,8 +73,25 @@ bind_disk() {
 	uci set "fstab.ty_$role.enabled=1"
 	uci set "fstab.ty_$role.options=$options"
 	uci commit fstab
-	block mount
-	volume "$role" || { echo '挂载后 UUID 或写权限校验未通过' >&2; return 1; }
+	rollback_bind() {
+		mounted=$(mounts | awk -v d="$dev" -v t="$base/$role" '$1==d && $2==t {print $1}')
+		if [ -n "$mounted" ]; then
+			/usr/bin/umount "$base/$role" 2>/dev/null || true
+		fi
+		uci -q delete "fstab.ty_$role" || true
+		uci commit fstab || true
+	}
+	if ! block mount; then
+		rollback_bind
+		echo '挂载执行失败，已回滚本次绑定配置' >&2
+		return 1
+	fi
+	if ! volume "$role"; then
+		rollback_bind
+		echo '挂载后 UUID 或写权限校验未通过，已回滚本次绑定配置' >&2
+		return 1
+	fi
+	exec 8>&-
 	/etc/init.d/ty-logs restart
 }
 bt_path() {
