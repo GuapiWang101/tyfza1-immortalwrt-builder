@@ -124,9 +124,14 @@ def cancel_test(target='127.0.0.1'):
         client.close()
         return reply.status, result[2:4].hex() if len(result) >= 4 else ''
 
-    # 批量取消必须被拒绝，异名取消必须被拒绝，同名属主允许明文取消。
-    status_bulk, ipp_bulk = ipp(0x003b, b'owner1')
-    assert status_bulk != 200 or ipp_bulk != '0000', (status_bulk, ipp_bulk)
+    # 批量取消（Cancel-Jobs 0x0038 / Cancel-My-Jobs 0x0039）必须被策略显式拒绝且原作业仍存在；
+    # 异名取消必须被拒绝，同名属主允许明文取消。
+    for op_name, op_code in (('Cancel-Jobs', 0x0038), ('Cancel-My-Jobs', 0x0039)):
+        status_bulk, ipp_bulk = ipp(op_code, b'owner1')
+        pending_bulk = subprocess.check_output(['lpstat', '-h', '127.0.0.1:8631', '-o'], text=True)
+        print('批量取消测试', target, op_name, status_bulk, ipp_bulk, pending_bulk.strip()[:24], flush=True)
+        assert (status_bulk != 200 or ipp_bulk != '0000') and ipp_bulk != '0400', (op_name, status_bulk, ipp_bulk)
+        assert f'brother-{job} ' in pending_bulk, (op_name, pending_bulk)
     for name in (b'owner2', b'owner1'):
         code, ipp_code = ipp(0x0008, name, job)
         pending = subprocess.check_output(['lpstat','-h','127.0.0.1:8631','-o'], text=True)
