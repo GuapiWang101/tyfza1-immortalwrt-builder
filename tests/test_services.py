@@ -89,7 +89,7 @@ mock_service() { echo "$1 $2"; }
         setup = """
 mkdir() { :; }
 cupsd() { :; }
-pidof() { return 0; }
+host_cups_running() { return 0; }
 count=0
 cups_ready() { [ "$count" -ge "$limit" ]; }
 sleep() { count=$((count+1)); }
