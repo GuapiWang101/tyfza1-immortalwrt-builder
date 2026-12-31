@@ -18,12 +18,8 @@ SPEC = importlib.util.spec_from_file_location('mobile_opts', APP / 'main.py')
 mobile = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(mobile)
 
-CANDIDATE_SQFS = [
-    *( [Path(os.environ['TY_MOBILE_SQFS'])] if os.environ.get('TY_MOBILE_SQFS') else [] ),
-    Path('/Users/guapiwang/Downloads/tyfza1-new/20261231-Mobile-RC4/ty-mobile.sqfs'),
-    Path('/Users/guapiwang/Downloads/tyfza1-new/20261230-Mobile-RC3/ty-mobile.sqfs'),
-]
-ACTIVE_SQFS = next((p for p in CANDIDATE_SQFS if p.is_file()), None)
+_ENV_SQFS = os.environ.get('TY_MOBILE_SQFS', '')
+ACTIVE_SQFS = Path(_ENV_SQFS) if _ENV_SQFS else None
 
 
 def _read_ppd(inner_path):
