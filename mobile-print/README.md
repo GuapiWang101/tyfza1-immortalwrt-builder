@@ -18,4 +18,10 @@ docker exec -i -e HOME=/tmp ty-check python3 - < smoke.py
 docker stop ty-check
 ```
 
-smoke.py 检查未嵌字 PDF 的中文笔画、IPP 同名与异名任务取消、IPP 属性、拒绝非法提交以及两种驱动输出。PDF、PWG Raster 和 Apple Raster 经 IPP 提交，JPEG、PNG 经网页接口提交。验收依据是对应 TCP 端口收到有正确指令头的输出，不能替代三端手机与两台真实打印机的出纸验收。
+smoke.py 检查未嵌字 PDF 的中文笔画、IPP 同名与异名任务取消、批量取消策略拒绝（`Cancel-Jobs` `0x0038` 与 `Cancel-My-Jobs` `0x0039`）、IPP 属性、拒绝非法提交以及两种驱动输出。PDF、PWG Raster 和 Apple Raster 经 IPP 提交，JPEG、PNG 经网页接口提交。验收依据是对应 TCP 端口收到有正确指令头的输出，不能替代三端手机与两台真实打印机的出纸验收。
+
+## 发现广播与实例稳定性
+
+- `cupsd.conf` 保持 `<Location /admin>` 为 `Deny from all`，不向局域网开放管理接口。
+- 宿主机 `ty-mobile` 启动探活及监控循环每 2 秒读取 `http://<LAN>:8632/api/health`，仅在 HTTP `200` 且对应队列位于 `"queues"` 列表时挂载 `/var/run/ty-<queue>.service`；端口失联、设备拔出、状态未知或 HTTP `503` 时自动撤销对应 AirPrint 广播，仅在符号链接集合变化时重载 `avahi-daemon`。
+- `init.d/ty-mobile` 使用已校验的 UCI 槽位参数保持 procd 实例命令行稳定，单台打印机热插拔仅影响对应槽位的 `ports.json` 与广播状态，不会重启共享 `cupsd` 中断另一台打印机的在途任务。
