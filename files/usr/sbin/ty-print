@@ -51,12 +51,27 @@ refresh() {
 	done
 	/etc/init.d/p910nd start 9>&-
 	if [ "$(uci -q get ty_mobile.main.enabled)" = 1 ]; then
-		/etc/init.d/ty-mobile start 9>&- || logger -t ty-print '更新手机队列失败'
+		/etc/init.d/ty-mobile running >/dev/null 2>&1 || /etc/init.d/ty-mobile start 9>&- || logger -t ty-print '更新手机队列失败'
 	fi
 }
 # 就绪检查使用本地套接字，避免进程已存在但尚不能管理队列。
 sock=/var/run/cups/cups.sock
 queues=/etc/cups/printers.conf
+host_cups_running() {
+	local p root cmd
+	for p in $(pidof cupsd 2>/dev/null || true); do
+		root=$(readlink "/proc/$p/root" 2>/dev/null) || continue
+		[ "$root" = / ] || continue
+		if [ -r "/proc/$p/cmdline" ]; then
+			cmd=$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null || true)
+			case "$cmd" in
+				*"/jobs/etc/cupsd.conf"*) continue;;
+			esac
+		fi
+		return 0
+	done
+	return 1
+}
 cups_ready() {
 	LC_ALL=C timeout 2 lpstat -h "$sock" -r 2>/dev/null | grep -q '^scheduler is running'
 }
@@ -64,7 +79,7 @@ ensure_cups() {
 	local left=5
 	mkdir -p /var/run/cups /var/spool/cups/tmp /var/cache/cups /etc/avahi/services || return 1
 	cupsd -t || return 1
-	if ! pidof cupsd >/dev/null; then
+	if ! host_cups_running; then
 		/etc/init.d/cupsd start 9>&- || return 1
 	fi
 	while ! cups_ready; do
@@ -83,7 +98,7 @@ stop_if_empty() {
 	remaining=$(LC_ALL=C timeout 3 lpstat -h "$sock" -a) || return 1
 	if [ -z "$remaining" ] && ! grep -Eiq '^<(Default)?Class[[:space:]]' /etc/cups/classes.conf; then
 		/etc/init.d/cupsd disable || return 1
-		if pidof cupsd >/dev/null; then /etc/init.d/cupsd stop 9>&- || return 1; fi
+		if host_cups_running; then /etc/init.d/cupsd stop 9>&- || return 1; fi
 	fi
 }
 # 只对明确支持原始格式的打印机开放 IPP，不能将驱动型 USB 设备伪装成 AirPrint。
