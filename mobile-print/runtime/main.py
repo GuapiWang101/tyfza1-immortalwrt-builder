@@ -84,19 +84,19 @@ EPSON_PAGE_SIZES = [
     ('ENVC6', '信封 C6'),
 ]
 EPSON_PAPER_TYPES = [
-    ('PLAIN', '普通纸', ('NORMAL', 'HIGH')),
-    ('SFINE', '高质量喷墨纸', ('NORMAL', 'HIGH')),
-    ('PMMATT', '哑光/粗面纸', ('NORMAL', 'HIGH')),
-    ('PMPHOTO', '高级光泽相片纸', ('DRAFT', 'NORMAL', 'HIGH')),
-    ('LCPP', '光泽相片纸', ('DRAFT', 'NORMAL', 'HIGH')),
-    ('PSGLOS', '半光泽相片纸', ('DRAFT', 'NORMAL', 'HIGH')),
-    ('PLATINA', '超光泽相片纸', ('NORMAL', 'HIGH')),
-    ('ENV', '信封', ('NORMAL', 'HIGH')),
+    ('PLAIN', '普通纸', ('NORMAL', 'HIGH'), {'NORMAL': '标准', 'HIGH': '高'}, ()),
+    ('SFINE', '高质量喷墨纸', ('NORMAL', 'HIGH'), {'NORMAL': '标准', 'HIGH': '高'}, ()),
+    ('PMMATT', '哑光/粗面纸', ('NORMAL', 'HIGH'), {'NORMAL': '标准', 'HIGH': '高'}, ()),
+    ('PMPHOTO', '高级光泽相片纸', ('DRAFT', 'NORMAL', 'HIGH'), {'DRAFT': '标准', 'NORMAL': '高', 'HIGH': '照片 RPM'}, ()),
+    ('LCPP', '光泽相片纸', ('DRAFT', 'NORMAL', 'HIGH'), {'DRAFT': '标准', 'NORMAL': '高', 'HIGH': '照片 RPM'}, ()),
+    ('PSGLOS', '半光泽相片纸', ('DRAFT', 'NORMAL', 'HIGH'), {'DRAFT': '标准', 'NORMAL': '高', 'HIGH': '照片 RPM'}, ()),
+    ('PLATINA', '超光泽相片纸', ('NORMAL', 'HIGH'), {'NORMAL': '标准', 'HIGH': '照片 RPM'}, ()),
+    ('ENV', '信封', ('NORMAL', 'HIGH'), {'NORMAL': '标准', 'HIGH': '高'}, ('T4X6FULL', 'TL', 'T4X7', 'TPostcard')),
 ]
 EPSON_QUALITIES = [
-    ('DRAFT', '草稿/快速'),
+    ('DRAFT', '标准（相片专用档）'),
     ('NORMAL', '标准'),
-    ('HIGH', '高质量'),
+    ('HIGH', '高 / 照片 RPM'),
 ]
 
 PRINT_OPTIONS = {
@@ -140,7 +140,16 @@ PRINT_OPTIONS = {
         },
         'paper_type': {
             'default': 'PLAIN',
-            'choices': [{'value': v, 'label': l, 'qualities': list(qs)} for v, l, qs in EPSON_PAPER_TYPES],
+            'choices': [
+                {
+                    'value': v,
+                    'label': l,
+                    'qualities': list(qs),
+                    'quality_labels': dict(qlabels),
+                    'exclude_sizes': list(ex_sizes),
+                }
+                for v, l, qs, qlabels, ex_sizes in EPSON_PAPER_TYPES
+            ],
         },
         'fit': {'default': True},
         'economode': None,
@@ -151,7 +160,7 @@ _BROTHER_SIZE_MAP = dict(BROTHER_PAGE_SIZES)
 _BROTHER_TYPE_MAP = dict(BROTHER_PAPER_TYPES)
 _BROTHER_QUAL_MAP = dict(BROTHER_QUALITIES)
 _EPSON_SIZE_MAP = dict(EPSON_PAGE_SIZES)
-_EPSON_TYPE_MAP = {v: (l, set(qs)) for v, l, qs in EPSON_PAPER_TYPES}
+_EPSON_TYPE_MAP = {v: (l, set(qs), dict(qlabels), set(ex_sizes)) for v, l, qs, qlabels, ex_sizes in EPSON_PAPER_TYPES}
 _EPSON_QUAL_MAP = dict(EPSON_QUALITIES)
 
 
@@ -216,13 +225,16 @@ def resolve_print_options(model, raw_query=''):
             raise ValueError('不支持的纸张大小')
         if paper_type not in _EPSON_TYPE_MAP:
             raise ValueError('不支持的纸张类型')
-        type_label, allowed_quals = _EPSON_TYPE_MAP[paper_type]
+        type_label, allowed_quals, qlabels, ex_sizes = _EPSON_TYPE_MAP[paper_type]
+        if paper_size in ex_sizes:
+            raise ValueError(f'{type_label}不支持无边距尺寸 {paper_size}')
         if quality not in allowed_quals:
             raise ValueError(f'{type_label}不支持所选打印质量档位')
         ink = 'COLOR' if color == 'color' else 'MONO'
         opts.extend(['-o', f'PageSize={paper_size}', '-o', f'Ink={ink}',
                      '-o', f'MediaType={paper_type}_{quality}'])
-        summary = f"{paper_size} · {'彩色' if color == 'color' else '黑白'} · {_EPSON_QUAL_MAP[quality]} · {type_label}"
+        qlabel = qlabels.get(quality, _EPSON_QUAL_MAP[quality])
+        summary = f"{paper_size} · {'彩色' if color == 'color' else '黑白'} · {qlabel} · {type_label}"
     if fit:
         opts.extend(['-o', 'fit-to-page'])
     else:
@@ -251,10 +263,10 @@ JOB_STATE_ZH = {
     'unknown': '任务状态未知',
 }
 
-# 标准 RFC 8011 / CUPS 原因码（剥离 -error/-warning/-report 后缀后匹配）
+# 标准 RFC 8011 / CUPS 原因码（优先精确匹配，再剥离 -error/-warning/-report 后缀）
 REASONS_ZH = {
-    'media-empty': ('缺纸', '缺纸，请补充 A4 纸张后重试', 'error'),
-    'media-needed': ('缺纸', '等待装纸，请补充 A4 纸张', 'error'),
+    'media-empty': ('缺纸', '缺纸，请补充对应尺寸纸张后重试', 'error'),
+    'media-needed': ('缺纸', '等待装纸，请补充对应尺寸纸张', 'error'),
     'media-jam': ('卡纸', '发生卡纸，请打开打印机清理卡纸', 'error'),
     'media-low': ('纸张偏少', '纸盒纸张偏少，请及时补充', 'warn'),
     'cover-open': ('机盖未关', '机盖或前盖未关严，请合上后再试', 'error'),
@@ -308,7 +320,7 @@ LOG_PATTERNS = [
     (r'out of memory|cannot allocate|killed|oom', '打印渲染内存不足，请尝试降低 PDF 复杂度或分批打印'),
     (r'filter failed|rastertobrlaser|epson-escpr|ghostscript|gs exited', '文档渲染失败，请检查文件是否损坏或重新导出 PDF'),
     (r'media[- ]jam|paper jam', '打印机报告卡纸，请打开清理'),
-    (r'out of paper|media[- ]empty|no paper', '打印机报告缺纸，请补充 A4 纸张'),
+    (r'out of paper|media[- ]empty|no paper', '打印机报告缺纸，请补充对应尺寸纸张'),
     (r'cover[- ]open|door[- ]open', '打印机机盖未关严'),
     (r'toner.*empty|ink.*empty|out of (?:toner|ink)', '碳粉或墨水已耗尽'),
     (r'offline|timed out|timeout', '打印机离线或响应超时'),
@@ -327,14 +339,21 @@ def document_type(declared, header):
 
 
 def sanitize_detail(text, limit=160):
-    """脱敏服务报错文本：移除路径、IP、内部用户名和可打印外字符。"""
+    """脱敏服务报错文本：移除路径、IPv4/IPv6、内部用户名、文档名和异常控制字符。"""
     if not text:
         return ''
     cleaned = str(text)
     cleaned = re.sub(r'\bweb-[0-9a-f]{8,}\b', '[user]', cleaned, flags=re.I)
+    cleaned = re.sub(r'\b(user|owner|requesting-user-name)\s*[:=]\s*(?:"[^"]*"|\'[^\']*\'|\S+)',
+                     lambda m: f'{m.group(1)}=[user]', cleaned, flags=re.I)
+    cleaned = re.sub(r'\bfor\s+user\s+(?:"[^"]*"|\'[^\']*\'|\S+)', 'for user [user]', cleaned, flags=re.I)
+    cleaned = re.sub(r'\[[0-9a-fA-F:]{2,45}\](?::\d+)?', '[ip]', cleaned)
+    cleaned = re.sub(r'(?<![0-9a-fA-F:])(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}(?![0-9a-fA-F:])', '[ip]', cleaned)
+    cleaned = re.sub(r'(?<![0-9a-fA-F:])(?:[0-9a-fA-F]{0,4}:){1,7}:(?:[0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4})*)?(?:\d{1,3}(?:\.\d{1,3}){3})?(?:%[0-9a-zA-Z]+)?(?![0-9a-fA-F:])',
+                     lambda m: '[ip]' if '::' in m.group(0) else m.group(0), cleaned)
     cleaned = re.sub(r'(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?', '[ip]', cleaned)
-    cleaned = re.sub(r'/(?:jobs|tmp|usr|var|etc|dev)(?:/[^\s"\')\]>,;]*)?', '[path]', cleaned)
-    cleaned = re.sub(r'\b(?:job-name|title|document-name)\s*[:=]\s*(?:"[^"]*"|\'[^\']*\'|\S+)', '[doc]', cleaned, flags=re.I)
+    cleaned = re.sub(r'/(?:opt/print|jobs|tmp|usr|var|etc|dev|home|root|run|mnt)(?:/[^\s"\')\]>,;]*)?', '[path]', cleaned)
+    cleaned = re.sub(r'\b(?:job-name|title|document-name|doc(?:ument)?)\s*[:=]\s*(?:"[^"]*"|\'[^\']*\'|\S+)', '[doc]', cleaned, flags=re.I)
     cleaned = ''.join(ch if ch.isprintable() and ch not in '\r\n\t' else ' ' for ch in cleaned)
     cleaned = re.sub(r'\s+', ' ', cleaned).strip()
     return cleaned[:limit]
@@ -344,6 +363,10 @@ def reason_info(raw):
     """解析单个 IPP state-reason，返回 (base, short, desc, severity) 或 None。"""
     if not raw or raw == 'none':
         return None
+    exact = REASONS_ZH.get(raw)
+    if exact:
+        short, desc, sev = exact
+        return raw, short, desc, sev
     suffix_sev = None
     base = raw
     for suffix, sev in (('-error', 'error'), ('-warning', 'warn'), ('-report', 'info')):
@@ -395,19 +418,27 @@ def ipp_request(op_id, printer_uri, extra_attrs=(), requested=(), user=None, req
     return bytes(body)
 
 
-def parse_ipp(data):
-    """安全解析 IPP 响应，返回 (status_code, {attr_name: [values]})。"""
+def parse_ipp(data, expected_req_id=None):
+    """安全解析 IPP 响应，校验版本、request-id 与 0x03 结束标记，返回 (status_code, {attr_name: [values]})。"""
     if len(data) < 8:
         raise ValueError('IPP 响应过短')
+    ver_major = data[0]
+    if ver_major not in (1, 2):
+        raise ValueError(f'不支持的 IPP 版本: {ver_major}')
     status = struct.unpack_from('>H', data, 2)[0]
+    req_id = struct.unpack_from('>I', data, 4)[0]
+    if expected_req_id is not None and req_id != expected_req_id:
+        raise ValueError('IPP request-id 不匹配')
     pos = 8
     limit = len(data)
     attrs = {}
     last_name = None
+    saw_end = False
     while pos < limit:
         tag = data[pos]
         pos += 1
         if tag == 0x03:  # end-of-attributes-tag
+            saw_end = True
             break
         if tag <= 0x0f:  # delimiter tag
             last_name = None
@@ -440,50 +471,67 @@ def parse_ipp(data):
         else:
             val = raw
         attrs.setdefault(name, []).append(val)
+    if not saw_end:
+        raise ValueError('IPP 响应缺少结束标记')
     return status, attrs
 
 
-def ipp_call(op_id, printer_name, extra_attrs=(), requested=(), user=None, timeout=2.5):
+def ipp_call(op_id, printer_name, extra_attrs=(), requested=(), user=None, timeout=2.5, req_id=1):
     uri = f'ipp://{CUPS_HOST}:{CUPS_PORT}/printers/{printer_name}'
-    payload = ipp_request(op_id, uri, extra_attrs=extra_attrs, requested=requested, user=user)
+    payload = ipp_request(op_id, uri, extra_attrs=extra_attrs, requested=requested, user=user, req_id=req_id)
     conn = http.client.HTTPConnection(CUPS_HOST, CUPS_PORT, timeout=timeout)
     try:
         conn.request('POST', f'/printers/{printer_name}', payload,
                      {'Content-Type': 'application/ipp'})
         resp = conn.getresponse()
-        body = resp.read(262144)
+        body = resp.read(262144 + 1)
         if resp.status != 200:
             raise OSError(f'HTTP {resp.status}')
-        return parse_ipp(body)
+        if len(body) > 262144:
+            raise ValueError('IPP 响应过长被截断')
+        return parse_ipp(body, expected_req_id=req_id)
     finally:
         conn.close()
 
 
-def port_listening(port, tcp_path='/proc/net/tcp'):
-    """只读检测 /proc/net/tcp 确认本地打印端口是否 LISTEN，绝不建连抢占 p910nd。"""
+def port_listening(port, tcp_path='/proc/net/tcp', ports_path='/jobs/ports.json', max_age_s=15):
+    """只读检测本地打印端口是否 LISTEN：优先 /proc/net/tcp，不可用时回退宿主机原子写入的 ports.json，绝不建连抢占 p910nd。"""
+    target_port = str(int(port))
     path = Path(tcp_path)
-    if not path.is_file():
-        return None
-    target = f'{int(port):04X}'
-    try:
-        lines = path.read_text(encoding='ascii', errors='ignore').splitlines()[1:]
-    except OSError:
-        return None
-    for line in lines:
-        parts = line.split()
-        if len(parts) < 4 or parts[3] != '0A':
-            continue
-        local = parts[1]
-        if ':' not in local:
-            continue
-        addr_hex, port_hex = local.rsplit(':', 1)
-        if port_hex.upper() == target and addr_hex.upper() in ('00000000', '0100007F'):
-            return True
-    return False
+    if path.is_file():
+        target = f'{int(port):04X}'
+        try:
+            lines = path.read_text(encoding='ascii', errors='ignore').splitlines()[1:]
+        except OSError:
+            return None
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 4 or parts[3] != '0A':
+                continue
+            local = parts[1]
+            if ':' not in local:
+                continue
+            addr_hex, port_hex = local.rsplit(':', 1)
+            if port_hex.upper() == target and addr_hex.upper() in ('00000000', '0100007F'):
+                return True
+        return False
+    if ports_path:
+        ppath = Path(ports_path)
+        try:
+            st = ppath.stat()
+            if time.time() - st.st_mtime > max_age_s:
+                return None
+            data = json.loads(ppath.read_text(encoding='utf-8'))
+            val = data.get(target_port) if isinstance(data, dict) else None
+            if isinstance(val, bool):
+                return val
+        except (OSError, ValueError):
+            return None
+    return None
 
 
 class CupsLogWatch:
-    """拦截 cupsd stderr 错误摘要供上位机查询，同时原样透传给系统 stderr。"""
+    """拦截 cupsd stderr 错误摘要供上位机查询，同时脱敏后输出到系统 stderr。"""
     def __init__(self, max_entries=24, ttl=180):
         self.lock = threading.Lock()
         self.entries = deque(maxlen=max_entries)
@@ -567,12 +615,14 @@ class CupsLogWatch:
         try:
             for raw in iter(stream.readline, b''):
                 text = raw.decode('utf-8', 'replace')
+                self.ingest_line(text)
                 try:
-                    sink.write(text)
-                    sink.flush()
+                    redacted = sanitize_detail(text, limit=240)
+                    if redacted:
+                        sink.write(redacted + '\n')
+                        sink.flush()
                 except OSError:
                     pass
-                self.ingest_line(text)
         except OSError:
             pass
         finally:
@@ -606,18 +656,25 @@ JobSheets none none
     shutil.copyfile(ROOT / 'cups-files.conf', JOBS / 'etc/cups-files.conf')
 
 
-def _build_printer_health(key, slot, ipp_attrs, logwatch=None, tcp_path='/proc/net/tcp'):
-    state_code = (ipp_attrs.get('printer-state') or [0])[0]
-    state = PRINTER_STATES.get(state_code, 'unknown')
+def _build_printer_health(key, slot, ipp_attrs, logwatch=None, tcp_path='/proc/net/tcp', ports_path='/jobs/ports.json'):
+    raw_state = (ipp_attrs.get('printer-state') or [None])[0]
+    if isinstance(raw_state, int) and not isinstance(raw_state, bool) and raw_state in PRINTER_STATES:
+        state = PRINTER_STATES[raw_state]
+    else:
+        state = 'unknown'
     accepting = bool((ipp_attrs.get('printer-is-accepting-jobs') or [False])[0])
     raw_reasons = [str(r) for r in ipp_attrs.get('printer-state-reasons', []) if r and r != 'none']
     cups_msg = sanitize_detail((ipp_attrs.get('printer-state-message') or [''])[0])
-    listening = port_listening(9100 + int(slot), tcp_path=tcp_path)
+    listening = port_listening(9100 + int(slot), tcp_path=tcp_path, ports_path=ports_path)
     link = 'unknown' if listening is None else ('ok' if listening else 'port_down')
 
     severity = 'ok'
     summaries = []
     messages = []
+    if state == 'unknown':
+        severity = 'error'
+        summaries.append('状态未知')
+        messages.append('打印机状态缺失或不可识别，请检查打印服务')
     for raw in raw_reasons:
         info = reason_info(raw)
         if not info:
@@ -631,7 +688,7 @@ def _build_printer_health(key, slot, ipp_attrs, logwatch=None, tcp_path='/proc/n
             messages.append(desc)
 
     log_entry = logwatch.recent_for_queue(key) if logwatch else None
-    ready = accepting and state != 'stopped' and link != 'port_down'
+    ready = accepting and state in ('idle', 'printing') and severity != 'error' and link != 'port_down'
 
     if link == 'port_down':
         state = 'offline'
@@ -659,10 +716,7 @@ def _build_printer_health(key, slot, ipp_attrs, logwatch=None, tcp_path='/proc/n
             messages.append(log_entry['zh'])
 
     if ready:
-        if severity == 'error':
-            summary = summaries[0] if summaries else '就绪'
-            message = '；'.join(messages) if messages else '就绪'
-        elif severity == 'warn':
+        if severity == 'warn':
             summary = summaries[0] if summaries else '提醒'
             message = '；'.join(messages) if messages else '可打印，但设备有提醒'
         elif state == 'printing':
@@ -671,6 +725,10 @@ def _build_printer_health(key, slot, ipp_attrs, logwatch=None, tcp_path='/proc/n
         else:
             summary = '就绪'
             message = '就绪，可接收打印任务'
+        if last_error:
+            if severity == 'ok':
+                severity = 'warn'
+            message = f'{message}；近期报错：{last_error}'
     else:
         summary = summaries[0] if summaries else ('离线' if state == 'offline' else '不可用')
         message = '；'.join(messages) if messages else '当前队列不可用，请检查打印机'
@@ -679,6 +737,7 @@ def _build_printer_health(key, slot, ipp_attrs, logwatch=None, tcp_path='/proc/n
         'name': MODELS.get(key, key),
         'slot': slot,
         'state': state,
+        'ready': ready,
         'accepting': accepting,
         'link': link,
         'severity': severity,
@@ -692,7 +751,7 @@ def _build_printer_health(key, slot, ipp_attrs, logwatch=None, tcp_path='/proc/n
     }
 
 
-def collect_health(queues, logwatch=None, tcp_path='/proc/net/tcp'):
+def collect_health(queues, logwatch=None, tcp_path='/proc/net/tcp', ports_path='/jobs/ports.json'):
     """查询各队列 IPP 状态与端口连通性，返回 (ready_list, printers_dict, service_error)。"""
     ready = []
     printers = {}
@@ -712,7 +771,7 @@ def collect_health(queues, logwatch=None, tcp_path='/proc/net/tcp'):
             )
             if st >= 0x0400:
                 raise OSError(f'IPP 0x{st:04x}')
-            ok, detail = _build_printer_health(key, slot, attrs, logwatch=logwatch, tcp_path=tcp_path)
+            ok, detail = _build_printer_health(key, slot, attrs, logwatch=logwatch, tcp_path=tcp_path, ports_path=ports_path)
             printers[key] = detail
             if ok:
                 ready.append(key)
@@ -723,6 +782,7 @@ def collect_health(queues, logwatch=None, tcp_path='/proc/net/tcp'):
                 'name': MODELS.get(key, key),
                 'slot': slot,
                 'state': 'unknown',
+                'ready': False,
                 'accepting': False,
                 'link': 'unknown',
                 'severity': 'error',
@@ -834,7 +894,7 @@ def _build_job_status(record, ipp_attrs, printer_info=None, logwatch=None):
 
 
 def query_job_status(record, queues, logwatch=None):
-    """查询单条任务状态；若 CUPS 已过期清理则回退到内存缓存的终态。"""
+    """查询单条任务状态；仅 IPP 0x0406 (not-found) 视为已过期清理，其余错误按 503 暂时异常返回。"""
     rec = _unpack_receipt(record)
     printer_info = None
     queue = rec.get('queue')
@@ -866,24 +926,32 @@ def query_job_status(record, queues, logwatch=None):
         if st >= 0x0400:
             if rec.get('terminal'):
                 return 200, rec['terminal']
-            log_entry = logwatch.recent_for_job(rec['job_id']) if logwatch else None
-            if log_entry:
-                return 200, {
-                    'job': rec['job'],
-                    'queue': queue,
-                    'state': 'unknown',
-                    'done': True,
-                    'severity': 'warn',
-                    'reasons': [],
-                    'pages_done': None,
-                    'message': '任务已移出队列，最近报错：' + log_entry['zh'],
-                    'cups_message': log_entry['detail'],
-                    'last_error': log_entry['zh'] + (f"（{log_entry['detail']}）" if log_entry['detail'] else ''),
-                    'printer_state': printer_info.get('state') if printer_info else None,
-                    'printer_summary': printer_info.get('summary') if printer_info else None,
-                    'printer_reasons': printer_info.get('reasons') if printer_info else [],
-                }
-            return 404, {'job': rec['job'], 'state': 'unknown', 'done': True, 'message': '任务记录已过期，请直接核对打印机'}
+            if st == 0x0406:
+                log_entry = logwatch.recent_for_job(rec['job_id']) if logwatch else None
+                if log_entry:
+                    return 200, {
+                        'job': rec['job'],
+                        'queue': queue,
+                        'state': 'unknown',
+                        'done': True,
+                        'severity': 'warn',
+                        'reasons': [],
+                        'pages_done': None,
+                        'message': '任务已移出队列，最近报错：' + log_entry['zh'],
+                        'cups_message': log_entry['detail'],
+                        'last_error': log_entry['zh'] + (f"（{log_entry['detail']}）" if log_entry['detail'] else ''),
+                        'printer_state': printer_info.get('state') if printer_info else None,
+                        'printer_summary': printer_info.get('summary') if printer_info else None,
+                        'printer_reasons': printer_info.get('reasons') if printer_info else [],
+                    }
+                return 404, {'job': rec['job'], 'state': 'unknown', 'done': True, 'message': '任务记录已过期，请直接核对打印机'}
+            return 503, {
+                'job': rec['job'],
+                'queue': queue,
+                'state': 'unknown',
+                'done': False,
+                'message': f'打印调度服务暂时异常（IPP 0x{st:04x}），请稍后重试',
+            }
         payload = _build_job_status(rec, jattrs, printer_info=printer_info, logwatch=logwatch)
         if isinstance(record, dict) and payload['done']:
             record['terminal'] = payload
@@ -965,13 +1033,22 @@ class Handler(BaseHTTPRequestHandler):
             subprocess.run(['cancel', '-h', CUPS, '-U', owner, job], check=True,
                            timeout=5, capture_output=True, stdin=subprocess.DEVNULL)
         except subprocess.CalledProcessError:
-            detail = {'job': job}
+            detail = {'job': job, 'done': False}
+            terminal = False
             queues = getattr(self.server, 'queues', {})
             if rec.get('queue') in queues and rec.get('job_id') is not None:
                 code, jstatus = query_job_status(raw, queues, getattr(self.server, 'logwatch', None))
                 if code == 200:
-                    detail.update({'state': jstatus.get('state'), 'message': jstatus.get('message')})
-            self.server.receipts.pop(ticket, None)
+                    terminal = bool(jstatus.get('done'))
+                    detail.update({'state': jstatus.get('state'), 'message': jstatus.get('message'), 'done': terminal})
+                elif code == 404:
+                    terminal = True
+                    detail.update({'state': 'unknown', 'message': jstatus.get('message'), 'done': True})
+                else:
+                    detail.update({'state': 'unknown', 'message': jstatus.get('message'), 'done': False})
+                    return self.reply(503, detail)
+            if terminal:
+                self.server.receipts.pop(ticket, None)
             return self.reply(409, detail)
         except (OSError, subprocess.TimeoutExpired):
             return self.reply(503, {})
