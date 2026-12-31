@@ -1,5 +1,6 @@
 @import url('/tokens.css');
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{margin:0;background:var(--canvas);color:var(--ink);font:16px/1.5 system-ui,"PingFang SC","Microsoft YaHei",sans-serif}
 header{background:var(--surface);border-bottom:1px solid var(--line)}
 header div,main{max-width:600px;margin:auto;padding:0 var(--pad)}
