@@ -33,6 +33,10 @@ def verify_root(read, listing):
     require(b"flock -w" not in ty_mobile and b"flock -n 8" in ty_mobile,
             "ty-mobile 使用了 BusyBox 不支持的 flock -w 或缺少 flock -n 锁循环")
     require(b"ports.json" in ty_mobile, "ty-mobile 缺少宿主机 ports.json 状态同步逻辑")
+    require(b"sync_avahi" in ty_mobile and b"parse_ready_queues" in ty_mobile,
+            "ty-mobile 缺少动态 AirPrint 广播同步逻辑")
+    require(re.search(r"(?m)^l.*squashfs-root/usr/bin/flock -> (\.\./\.\./bin/busybox|/bin/busybox|busybox)$", listing),
+            "usr/bin/flock 未指向 busybox")
     require(b"[-sxun]" in read("bin/busybox"), "BusyBox 未启用兼容的 flock -n 支持")
     require(b"procd_set_param respawn" in read("etc/init.d/ty-logs"), "缺少日志恢复")
     require(b"ty-storage ready data" in read("etc/init.d/ksmbd"), "共享缺少挂载校验")
