@@ -2,6 +2,7 @@
 import importlib.util
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -17,12 +18,17 @@ SPEC = importlib.util.spec_from_file_location('mobile_opts', APP / 'main.py')
 mobile = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(mobile)
 
-RC3_SQFS = Path('/Users/guapiwang/Downloads/tyfza1-new/20261230-Mobile-RC3/ty-mobile.sqfs')
+CANDIDATE_SQFS = [
+    *( [Path(os.environ['TY_MOBILE_SQFS'])] if os.environ.get('TY_MOBILE_SQFS') else [] ),
+    Path('/Users/guapiwang/Downloads/tyfza1-new/20261231-Mobile-RC4/ty-mobile.sqfs'),
+    Path('/Users/guapiwang/Downloads/tyfza1-new/20261230-Mobile-RC3/ty-mobile.sqfs'),
+]
+ACTIVE_SQFS = next((p for p in CANDIDATE_SQFS if p.is_file()), None)
 
 
 def _read_ppd(inner_path):
     res = subprocess.run(
-        ['unsquashfs', '-cat', str(RC3_SQFS), inner_path],
+        ['unsquashfs', '-cat', str(ACTIVE_SQFS), inner_path],
         capture_output=True, text=True, timeout=10,
     )
     if res.returncode != 0:
@@ -35,10 +41,22 @@ def _ppd_choices(text, key):
     return {m.group(1) for m in pat.finditer(text)}
 
 
+def _ppd_labels(text, key):
+    pat = re.compile(rf'^\*{re.escape(key)}\s+([^/\s:]+)/([^:]+):', re.MULTILINE)
+    return {m.group(1): m.group(2).strip() for m in pat.finditer(text)}
+
+
+def _ppd_uiconstraints(text):
+    pat = re.compile(r'^\*UIConstraints:\s*\*(\S+)\s+(\S+)\s+\*(\S+)\s+(\S+)\s*$', re.MULTILINE)
+    return [(m.group(1), m.group(2), m.group(3), m.group(4)) for m in pat.finditer(text)]
+
+
 class PrintOptionsTest(unittest.TestCase):
-    def test_matches_real_rc3_ppds(self):
-        if not RC3_SQFS.is_file() or not shutil.which('unsquashfs'):
-            self.skipTest('本地无 RC3 ty-mobile.sqfs 或 unsquashfs，跳过真实 PPD 比对')
+    def test_matches_real_ppds_and_uiconstraints(self):
+        if not ACTIVE_SQFS or not shutil.which('unsquashfs'):
+            if os.environ.get('TY_MOBILE_SQFS'):
+                self.fail(f"TY_MOBILE_SQFS 不可用或缺少 unsquashfs: {os.environ['TY_MOBILE_SQFS']}")
+            self.skipTest('本地无 ty-mobile.sqfs 或 unsquashfs，跳过真实 PPD 比对')
 
         bro_ppd = _read_ppd('opt/print/brother.ppd')
         bro_sizes = _ppd_choices(bro_ppd, 'PageSize')
@@ -50,18 +68,53 @@ class PrintOptionsTest(unittest.TestCase):
         self.assertIn('*brlaserEconomode', bro_ppd)
         self.assertNotIn('*ColorModel', bro_ppd)
         self.assertNotIn('*Ink', bro_ppd)
+        bro_constraints = _ppd_uiconstraints(bro_ppd)
+        self.assertEqual(bro_constraints, [])
 
         eps_ppd = _read_ppd('opt/print/epson.ppd')
         eps_sizes = _ppd_choices(eps_ppd, 'PageSize')
         eps_ink = _ppd_choices(eps_ppd, 'Ink')
         eps_media = _ppd_choices(eps_ppd, 'MediaType')
+        eps_media_labels = _ppd_labels(eps_ppd, 'MediaType')
+        eps_constraints = _ppd_uiconstraints(eps_ppd)
         self.assertTrue({v for v, _ in mobile.EPSON_PAGE_SIZES}.issubset(eps_sizes))
         self.assertEqual(eps_ink, {'COLOR', 'MONO'})
-        for ptype, _, quals in mobile.EPSON_PAPER_TYPES:
+        self.assertGreater(len(eps_constraints), 0)
+
+        # 核对真实 PPD MediaType 英文标签与前端 quality_labels 映射一致
+        zh_to_en = {'标准': 'Standard', '高': 'High', '照片 RPM': 'Photo RPM'}
+        for ptype, _, quals, qlabels, ex_sizes in mobile.EPSON_PAPER_TYPES:
             for q in quals:
-                self.assertIn(f'{ptype}_{q}', eps_media, f'缺失 {ptype}_{q}')
+                key = f'{ptype}_{q}'
+                self.assertIn(key, eps_media, f'缺失 {key}')
+                ppd_lbl = eps_media_labels.get(key, '')
+                expected_en = zh_to_en[qlabels[q]]
+                self.assertTrue(
+                    ppd_lbl.endswith(expected_en),
+                    f'{key} 标签不匹配: PPD={ppd_lbl!r} vs UI={qlabels[q]!r} ({expected_en!r})',
+                )
             for absent in {'DRAFT', 'NORMAL', 'HIGH'} - set(quals):
                 self.assertNotIn(f'{ptype}_{absent}', eps_media, f'不应出现 {ptype}_{absent}')
+            # 穷举所有允许的 (paper_size, paper_type, quality) 组合，确保 0 条命中 *UIConstraints
+            for psize, _ in mobile.EPSON_PAGE_SIZES:
+                for q in quals:
+                    selected = {'PageSize': psize, 'MediaType': f'{ptype}_{q}'}
+                    if psize in ex_sizes:
+                        with self.assertRaises(ValueError, msg=f'应拒绝 {ptype}+{psize}'):
+                            mobile.resolve_print_options('epson', f'paper_type={ptype}&paper_size={psize}&quality={q}')
+                        continue
+                    mobile.resolve_print_options('epson', f'paper_type={ptype}&paper_size={psize}&quality={q}')
+                    for k1, v1, k2, v2 in eps_constraints:
+                        self.assertFalse(
+                            selected.get(k1) == v1 and selected.get(k2) == v2,
+                            f'命中 Epson PPD *UIConstraints: {k1}={v1} 与 {k2}={v2} ({selected})',
+                        )
+        # 确认所有真实 *UIConstraints 中涉及已开放纸张/介质的规则均已被 exclude_sizes 覆盖
+        open_sizes = {v for v, _ in mobile.EPSON_PAGE_SIZES}
+        for k1, v1, k2, v2 in eps_constraints:
+            if k1 == 'PageSize' and k2 == 'MediaType' and v1 in open_sizes:
+                ptype, _, _, _, ex_sizes = next(t for t in mobile.EPSON_PAPER_TYPES if v2.startswith(t[0] + '_'))
+                self.assertIn(v1, ex_sizes, f'未拦截约束: {ptype} + {v1}')
 
     def test_defaults_when_query_empty(self):
         b_opts, b_sum = mobile.resolve_print_options('brother', '')
@@ -105,7 +158,13 @@ class PrintOptionsTest(unittest.TestCase):
              '-o', 'fit-to-page'],
         )
         self.assertIn('黑白', e_sum)
-        self.assertIn('草稿', e_sum)
+        self.assertIn('标准', e_sum)
+
+        _, p_rpm = mobile.resolve_print_options(
+            'epson',
+            'paper_size=A4&color=color&quality=HIGH&paper_type=PLATINA',
+        )
+        self.assertIn('照片 RPM', p_rpm)
 
     def test_rejects_invalid_and_injection_queries(self):
         bad_cases = [
@@ -121,6 +180,10 @@ class PrintOptionsTest(unittest.TestCase):
             ('epson', 'economode=0'),
             ('epson', 'paper_type=PLAIN&quality=DRAFT'),
             ('epson', 'paper_type=ENV&quality=DRAFT'),
+            ('epson', 'paper_type=ENV&paper_size=T4X6FULL&quality=NORMAL'),
+            ('epson', 'paper_type=ENV&paper_size=TL&quality=HIGH'),
+            ('epson', 'paper_type=ENV&paper_size=T4X7&quality=NORMAL'),
+            ('epson', 'paper_type=ENV&paper_size=TPostcard&quality=HIGH'),
             ('epson', 'color=cmyk'),
             ('epson', 'paper_size=A3'),
             ('epson', 'paper_size=A4%0Afoo'),
@@ -135,12 +198,15 @@ class PrintOptionsTest(unittest.TestCase):
             'epson', '0',
             {'printer-state': [3], 'printer-is-accepting-jobs': [True], 'printer-state-reasons': ['none']},
             tcp_path='/nonexistent-proc-tcp',
+            ports_path='/nonexistent-ports.json',
         )
         self.assertEqual(info['options']['color']['default'], 'color')
         self.assertFalse(info['options']['color']['locked'])
 
         with mock.patch.object(mobile, 'ipp_call', side_effect=OSError('down')):
-            _, printers, _ = mobile.collect_health({'brother': '1'}, tcp_path='/nonexistent-proc-tcp')
+            _, printers, _ = mobile.collect_health(
+                {'brother': '1'}, tcp_path='/nonexistent-proc-tcp', ports_path='/nonexistent-ports.json'
+            )
         self.assertTrue(printers['brother']['options']['color']['locked'])
         self.assertIsNotNone(printers['brother']['options']['economode'])
 
@@ -204,10 +270,13 @@ class PrintOptionsTest(unittest.TestCase):
         html = (APP / 'index.html').read_text(encoding='utf-8')
         for elem_id in ('paper-size', 'copies', 'color', 'quality', 'paper-type', 'fit', 'economode', 'economode-wrap', 'quality-warn', 'opt-note'):
             self.assertIn(f'id="{elem_id}"', html)
+        css = (APP / 'style.css').read_text(encoding='utf-8')
+        self.assertIn('[hidden]{display:none!important}', css)
         js = (APP / 'page.js').read_text(encoding='utf-8')
         for banned in ('innerHTML', 'outerHTML', 'document.write'):
             self.assertNotIn(banned, js)
-        self.assertIn('URLSearchParams', js)
+        for required in ('URLSearchParams', 'exclude_sizes', 'quality_labels', 'AbortController', 'jobGen'):
+            self.assertIn(required, js)
         if shutil.which('node'):
             res = subprocess.run(['node', '--check', str(APP / 'page.js')], capture_output=True, text=True, timeout=5)
             self.assertEqual(res.returncode, 0, res.stderr)
