@@ -111,7 +111,7 @@ logger() { echo '重复设备' >&2; }
         script += """
 mkdir() { :; }
 cupsd() { :; }
-pidof() { :; }
+host_cups_running() { return 0; }
 cups_ready() { return 0; }
 lpadmin() { :; }
 ipp "$1" "$2" "$3"
