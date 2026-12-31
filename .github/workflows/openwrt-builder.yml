@@ -844,8 +844,41 @@ jobs:
       id: organize
       if: steps.compile.outputs.status == 'success' && (env.UPLOAD_FIRMWARE == 'true' || env.UPLOAD_RELEASE == 'true') && !cancelled()
       run: |
+        set -euo pipefail
         cd "$RUNNER_TEMP/verified-firmware"
         sha256sum -c sha256sums
+        python3 - <<'PY'
+        import re, struct, subprocess
+        from pathlib import Path
+        itbs = sorted(Path('.').glob('*-squashfs-sysupgrade.itb'))
+        if itbs:
+            out = []
+            for itb in itbs:
+                data = itb.read_bytes()
+                offsets = [m.start() for m in re.finditer(b'hsqs', data)
+                           if m.start() + 96 <= len(data)
+                           and struct.unpack_from('<HH', data, m.start() + 28) == (4, 0)
+                           and 96 < struct.unpack_from('<Q', data, m.start() + 40)[0] <= len(data) - m.start()]
+                if len(offsets) != 1:
+                    raise SystemExit(f'无法定位唯一 SquashFS: {itb}')
+                db = subprocess.check_output(['unsquashfs', '-o', str(offsets[0]), '-cat', str(itb), 'lib/apk/db/installed']).decode('utf-8', 'replace')
+                pkgs = []
+                cur = {}
+                for line in db.splitlines() + ['']:
+                    if not line:
+                        if 'P' in cur:
+                            pkgs.append(f"{cur['P']} - {cur.get('V', '')}")
+                        cur = {}
+                    elif len(line) >= 2 and line[1] == ':':
+                        cur[line[0]] = line[2:]
+                out.append(f"# {itb.name} ({len(pkgs)} packages)")
+                out.extend(sorted(pkgs))
+            Path('rootfs-installed.txt').write_text('\n'.join(out) + '\n', encoding='utf-8')
+        PY
+        if [ -f rootfs-installed.txt ]; then
+          sha256sum rootfs-installed.txt | sed 's/  / */' >> sha256sums
+          sha256sum -c sha256sums
+        fi
         echo "FIRMWARE=$PWD" >> "$GITHUB_ENV"
         echo "status=success" >> "$GITHUB_OUTPUT"
 
