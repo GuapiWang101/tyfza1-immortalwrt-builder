@@ -121,7 +121,21 @@ def verify_fit(data, devices, recovery):
         fs = part('loadables', b'filesystem')
         check(fs.startswith(b'hsqs') and 96 < struct.unpack_from('<Q', fs, 40)[0] <= len(fs),
               'SquashFS 长度无效')
-        check(compatible[0].encode() in data[-4096:], '升级元数据机型不匹配')
+        verify_fw_trailer(data, compatible[0])
+
+
+def verify_fw_trailer(data, expected_compat):
+    """校验 OpenWrt fwtool FWx0 尾部元数据 CRC32 与 supported_devices JSON。"""
+    check(len(data) >= 32, '升级元数据过短')
+    magic, crc, typ, pad, size = struct.unpack('>4sIB3sI', data[-16:])
+    check(magic == b'FWx0' and typ == 1 and 24 < size <= 4096 and size <= len(data),
+          'FWx0 元数据头部无效')
+    actual_crc = (zlib.crc32(data[:-16]) ^ 0xffffffff) & 0xffffffff
+    check(actual_crc == crc, f'FWx0 元数据 CRC32 校验失败: {actual_crc:08x} != {crc:08x}')
+    payload_bytes = data[len(data) - size + 8:-16]
+    meta = json.loads(payload_bytes.decode('utf-8'))
+    check(isinstance(meta, dict) and expected_compat in meta.get('supported_devices', []),
+          '升级元数据 supported_devices 不匹配')
 
 
 def stage(folder, output, profile):
