@@ -163,9 +163,131 @@ class PrinterErrorReportingTest(unittest.TestCase):
             {'printer-state': [3], 'printer-is-accepting-jobs': [True], 'printer-state-reasons': ['none']},
             logwatch=watch, tcp_path='/missing', ports_path='/missing',
         )
-        self.assertTrue(ok3)
-        self.assertIn('近期报错', info3['message'])
-        self.assertEqual(info3['severity'], 'warn')
+        # P1-01: 端口状态缺失/过期（link=unknown）时不得报告 ready
+        self.assertFalse(ok3)
+        self.assertEqual(info3['link'], 'unknown')
+        self.assertEqual(info3['severity'], 'error')
+        self.assertIn('链路状态未知', info3['summary'])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pjson = Path(tmp) / 'ports.json'
+            pjson.write_text(json.dumps({'9101': True}))
+            ok4, info4 = app._build_printer_health(
+                'brother', '1',
+                {'printer-state': [3], 'printer-is-accepting-jobs': [True], 'printer-state-reasons': ['none']},
+                logwatch=watch, tcp_path='/missing', ports_path=pjson,
+            )
+            self.assertTrue(ok4)
+            self.assertIn('近期报错', info4['message'])
+            self.assertEqual(info4['severity'], 'warn')
+
+            # 拒绝符号链接和未来时间戳（>5s）
+            link_path = Path(tmp) / 'ports-link.json'
+            link_path.symlink_to(pjson)
+            self.assertIsNone(app.port_listening(9101, tcp_path='/missing', ports_path=link_path))
+            fut_ts = app.time.time() + 60
+            os.utime(pjson, (fut_ts, fut_ts))
+            self.assertIsNone(app.port_listening(9101, tcp_path='/missing', ports_path=pjson))
+
+    def test_rc6_strict_ipp_validation_and_sanitization_and_limits(self):
+        # P2-05: 严格 bool / int 长度与值域校验
+        bad_bool_val = b'\x02\x00\x00\x00\x00\x00\x00\x01\x04' + app.ipp_attr(0x22, 'printer-is-accepting-jobs', b'\x02') + b'\x03'
+        bad_bool_len = b'\x02\x00\x00\x00\x00\x00\x00\x01\x04' + app.ipp_attr(0x22, 'printer-is-accepting-jobs', b'\x01\x00') + b'\x03'
+        bad_int_len = b'\x02\x00\x00\x00\x00\x00\x00\x01\x04' + app.ipp_attr(0x23, 'printer-state', b'\x00\x03') + b'\x03'
+        for bad in (bad_bool_val, bad_bool_len, bad_int_len):
+            with self.assertRaises(ValueError):
+                app.parse_ipp(bad)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pjson = Path(tmp) / 'ports.json'
+            pjson.write_text(json.dumps({'9101': True}))
+            for fake_acc in ('false', 1, None):
+                ok, info = app._build_printer_health(
+                    'brother', '1',
+                    {'printer-state': [3], 'printer-is-accepting-jobs': [fake_acc], 'printer-state-reasons': ['none']},
+                    tcp_path='/missing', ports_path=pjson,
+                )
+                self.assertFalse(ok)
+                self.assertFalse(info['accepting'])
+
+            # IPP 0x0300 不得视为成功
+            with patch.object(app, 'ipp_call', return_value=(0x0300, {'printer-state': [3], 'printer-is-accepting-jobs': [True]})):
+                ready, printers, _ = app.collect_health({'brother': '1'}, tcp_path='/missing', ports_path=pjson)
+                self.assertEqual(ready, [])
+                self.assertFalse(printers['brother']['ready'])
+
+        rec = {'expires': app.time.monotonic() + 300, 'owner': 'u', 'job': 'brother-1', 'queue': 'brother', 'job_id': 1, 'terminal': None}
+        with patch.object(app, 'ipp_call', return_value=(0x0300, {})):
+            code, payload = app.query_job_status(rec, {'brother': '1'})
+            self.assertEqual(code, 503)
+            self.assertFalse(payload['done'])
+        jinfo = app._build_job_status(rec, {'job-state': [True], 'job-impressions-completed': [True]})
+        self.assertEqual(jinfo['state'], 'unknown')
+        self.assertIsNone(jinfo['pages_done'])
+        jinfo_neg = app._build_job_status(rec, {'job-state': [9], 'job-impressions-completed': [-1]})
+        self.assertIsNone(jinfo_neg['pages_done'])
+
+        # P2-06: OOM 误报收紧、脱敏增强、超长 Job ID 不抛异常
+        self.assertEqual(app.translate_log_line('zoom factor changed'), '')
+        self.assertEqual(app.translate_log_line('process killed by signal'), '')
+        self.assertIn('内存不足', app.translate_log_line('oom-killer invoked'))
+        self.assertIn('内存不足', app.translate_log_line('Cannot allocate memory'))
+        raw = (
+            'username alice job owned by "bob smith" from ::ffff:192.168.1.9%eth0 '
+            'failed on "/jobs/my folder/a.pdf" and /tmp/dir with space/b.pdf for 2026.pdf'
+        )
+        clean = app.sanitize_detail(raw)
+        for leak in ('alice', 'bob smith', '192.168.1.9', 'my folder', 'a.pdf', 'dir with space', 'b.pdf', '2026.pdf'):
+            self.assertNotIn(leak, clean)
+        self.assertIn('[doc]', clean)
+        watch = app.CupsLogWatch()
+        watch.ingest_line('E [31/Dec/2026:07:30:01 +0800] [Job ' + '9' * 30 + '] filter failed')
+        self.assertEqual(len(watch.entries), 1)
+        self.assertIsNone(watch.entries[0]['job_id'])
+
+        # P2-06 + P2-04: 超长 Content-Length 返回 413/400 不抛 ValueError；读后超截止时间返回 408 不调 lp
+        def make_handler(length_val, body=b'%PDF-1.4\n'):
+            h = app.Handler.__new__(app.Handler)
+            out = []
+            h.reply = lambda code, payload, mime='application/json': out.append((code, payload))
+            h.path = '/api/print/brother/1'
+            msg = Message()
+            msg['Host'] = '192.168.1.1:8632'
+            msg['Origin'] = 'http://192.168.1.1:8632'
+            msg['X-Print-Request'] = 'local'
+            msg['Content-Type'] = 'application/pdf'
+            msg['Content-Length'] = length_val
+            h.headers = msg
+            h.rfile = io.BytesIO(body)
+            h.connection = type('C', (), {'settimeout': lambda self, _: None})()
+            h.server = type('S', (), {'hosts': {'192.168.1.1:8632'}, 'queues': {'brother': '1'}, 'receipts': {}, 'logwatch': None})()
+            return h, out
+
+        h1, o1 = make_handler('9' * 25)
+        h1.do_POST()
+        self.assertEqual(o1[-1][0], 413)
+        h2, o2 = make_handler('0' * 25)
+        h2.do_POST()
+        self.assertEqual(o2[-1][0], 400)
+
+        h3, o3 = make_handler('8', body=b'%PDF-1.4')
+        ticks = iter([0.0, 0.0, 31.0, 31.0])
+        with patch.object(app.time, 'monotonic', side_effect=lambda: next(ticks)), \
+             patch.object(app.subprocess, 'run') as run_mock:
+            h3.do_POST()
+            run_mock.assert_not_called()
+        self.assertEqual(o3[-1][0], 408)
+
+        # P2-04: BoundedThreadingHTTPServer handle_error 不泄露客户端 IP
+        srv = app.BoundedThreadingHTTPServer.__new__(app.BoundedThreadingHTTPServer)
+        err_buf = io.StringIO()
+        try:
+            raise RuntimeError('boom')
+        except RuntimeError:
+            with patch.object(app.sys, 'stderr', err_buf):
+                srv.handle_error(None, ('192.168.1.99', 54321))
+        self.assertIn('RuntimeError', err_buf.getvalue())
+        self.assertNotIn('192.168.1.99', err_buf.getvalue())
 
     def test_collect_health_and_port_down(self):
         watch = app.CupsLogWatch()
@@ -370,6 +492,7 @@ class PrinterErrorReportingTest(unittest.TestCase):
         msg['Content-Length'] = '8'
         handler.headers = msg
         handler.rfile = io.BytesIO(b'%PDF-1.4')
+        handler.connection = type('C', (), {'settimeout': lambda self, _: None})()
         mock_health = ([], {'brother': {'state': 'stopped', 'reasons': ['media-empty-error'], 'message': '缺纸，请补充对应尺寸纸张后重试'}}, None)
         with patch.object(app.shutil, 'disk_usage', return_value=type('D', (), {'free': 1 << 30})()), \
              patch.object(app, 'collect_health', return_value=mock_health):
