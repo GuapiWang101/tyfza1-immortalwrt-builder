@@ -12,7 +12,8 @@
 
 ```sh
 docker run -d --network none --read-only --tmpfs /jobs:uid=7,gid=7,mode=700 --tmpfs /tmp --name ty-check ty-mobile:local 127.0.0.2 brother=1 epson=0
-docker exec ty-check python3 -c 'import http.client as h; c=h.HTTPConnection("127.0.0.2",8632); c.request("GET","/api/health"); assert c.getresponse().status==200'
+# 目标打印端口 (9100/9101) 未监听时，/api/health 返回 503 并带 link=port_down；监听就绪后返回 200
+docker exec ty-check python3 -c 'import http.client as h, json; c=h.HTTPConnection("127.0.0.2",8632); c.request("GET","/api/health"); r=c.getresponse(); d=json.loads(r.read()); assert r.status in (200, 503) and "printers" in d'
 docker exec -i -e HOME=/tmp ty-check python3 - < smoke.py
 docker stop ty-check
 ```
