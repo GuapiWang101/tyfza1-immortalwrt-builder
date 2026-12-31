@@ -10,6 +10,7 @@ const paperTypeSel = byId('paper-type'), fitCheck = byId('fit'), ecoCheck = byId
 const ecoWrap = byId('economode-wrap'), qualityWarn = byId('quality-warn'), optNote = byId('opt-note');
 const copiesSel = byId('copies');
 let busy = false, valid = false, mime = '', receipt = '', pollTimer = null, pollStopAt = 0;
+let jobGen = 0, pollAbort = null;
 let printerOptions = {}, lastOptModel = '';
 
 function fillSelect(sel, choices, preferred, fallback) {
@@ -32,12 +33,26 @@ function selectedLabel(sel) {
   return opt ? opt.textContent : '';
 }
 
+function currentTypeEntry(opts) {
+  const types = (opts && opts.paper_type && opts.paper_type.choices) || [];
+  return types.find(t => t.value === paperTypeSel.value) || null;
+}
+
+function rebuildPaperSizes(opts, preferred) {
+  const typeEntry = currentTypeEntry(opts);
+  const excluded = typeEntry && Array.isArray(typeEntry.exclude_sizes) ? typeEntry.exclude_sizes : [];
+  const allSizes = (opts.paper_size && opts.paper_size.choices) || [];
+  const filtered = excluded.length ? allSizes.filter(s => !excluded.includes(s.value)) : allSizes;
+  fillSelect(paperSize, filtered, preferred, opts.paper_size && opts.paper_size.default);
+}
+
 function rebuildQuality(opts, preferred) {
-  const types = (opts.paper_type && opts.paper_type.choices) || [];
-  const typeEntry = types.find(t => t.value === paperTypeSel.value);
+  const typeEntry = currentTypeEntry(opts);
   const allowed = typeEntry && Array.isArray(typeEntry.qualities) ? typeEntry.qualities : null;
+  const qLabels = (typeEntry && typeEntry.quality_labels) || {};
   const allQuals = (opts.quality && opts.quality.choices) || [];
-  const filtered = allowed ? allQuals.filter(q => allowed.includes(q.value)) : allQuals;
+  const filtered = (allowed ? allQuals.filter(q => allowed.includes(q.value)) : allQuals)
+    .map(q => ({ value: q.value, label: qLabels[q.value] || q.label }));
   fillSelect(qualitySel, filtered, preferred, opts.quality && opts.quality.default);
 }
 
@@ -102,9 +117,9 @@ function syncOptions() {
   const prevColor = colorSel.value;
   const prevType = paperTypeSel.value;
   const prevQual = qualitySel.value;
-  fillSelect(paperSize, opts.paper_size && opts.paper_size.choices, prevSize, opts.paper_size && opts.paper_size.default);
   fillSelect(colorSel, opts.color && opts.color.choices, sameModel ? prevColor : (opts.color && opts.color.default), opts.color && opts.color.default);
   fillSelect(paperTypeSel, opts.paper_type && opts.paper_type.choices, prevType, opts.paper_type && opts.paper_type.default);
+  rebuildPaperSizes(opts, prevSize);
   rebuildQuality(opts, sameModel ? prevQual : (opts.quality && opts.quality.default));
   if (!sameModel) {
     fitCheck.checked = opts.fit ? !!opts.fit.default : true;
@@ -146,6 +161,10 @@ function stopPoll() {
     clearTimeout(pollTimer);
     pollTimer = null;
   }
+  if (pollAbort) {
+    pollAbort.abort();
+    pollAbort = null;
+  }
 }
 
 function renderPrinters(printers) {
@@ -167,7 +186,11 @@ function renderPrinters(printers) {
     const hasAlert = sev !== 'ok' || info.last_error || info.state === 'offline' || info.state === 'stopped';
     if (alert) {
       if (hasAlert) {
-        alert.textContent = info.message || info.last_error || '设备存在异常';
+        let msg = info.message || info.last_error || '设备存在异常';
+        if (info.last_error && !msg.includes(info.last_error)) {
+          msg += '；近期报错：' + info.last_error;
+        }
+        alert.textContent = msg;
         alert.className = 'printer-alert ' + (sev === 'error' ? 'error' : 'warn');
         alert.hidden = false;
       } else {
@@ -190,7 +213,9 @@ function renderPrinters(printers) {
 
 function showJobPayload(data) {
   const cls = data.done
-    ? (data.state === 'completed' ? (data.severity === 'warn' ? 'warn' : 'success') : 'error')
+    ? (data.state === 'completed'
+        ? (data.severity === 'error' ? 'error' : (data.severity === 'warn' ? 'warn' : 'success'))
+        : 'error')
     : (data.severity === 'error' ? 'error' : (data.severity === 'warn' ? 'warn' : ''));
   announce('result', data.message || '任务状态已更新。', cls);
   const lines = [];
@@ -215,30 +240,64 @@ function showJobPayload(data) {
 
 async function pollJob() {
   stopPoll();
-  if (!receipt || Date.now() > pollStopAt) return;
+  if (!receipt) return;
+  if (Date.now() > pollStopAt) {
+    receipt = '';
+    cancel.hidden = true;
+    announce('result', '状态跟踪已超时（5 分钟），请直接核对打印机。', 'warn');
+    update();
+    return;
+  }
   if (document.hidden) {
     pollTimer = setTimeout(pollJob, 4000);
     return;
   }
+  const myGen = jobGen;
+  const myReceipt = receipt;
+  const controller = new AbortController();
+  pollAbort = controller;
   try {
     const r = await fetch('/api/job', {
       cache: 'no-store',
-      headers: {'X-Print-Receipt': receipt}
+      headers: {'X-Print-Receipt': myReceipt},
+      signal: controller.signal
     });
+    if (myGen !== jobGen || receipt !== myReceipt) return;
     if (r.status === 403 || r.status === 404) {
+      let msg = r.status === 404 ? '任务记录已过期，请直接核对打印机。' : '查询凭据已过期，请直接核对打印机。';
+      try {
+        const body = await r.json();
+        if (myGen !== jobGen || receipt !== myReceipt) return;
+        if (body && body.message) msg = body.message;
+      } catch {}
       stopPoll();
+      receipt = '';
+      cancel.hidden = true;
+      announce('result', msg, 'warn');
+      update();
       return;
     }
     if (r.ok) {
       const data = await r.json();
+      if (myGen !== jobGen || receipt !== myReceipt) return;
       showJobPayload(data);
       if (data.done) return;
     }
-  } catch {
+  } catch (err) {
+    if (err && err.name === 'AbortError') return;
     // 瞬时网络抖动允许继续下一次查询
+  } finally {
+    if (pollAbort === controller) pollAbort = null;
   }
-  if (receipt && Date.now() < pollStopAt) {
-    pollTimer = setTimeout(pollJob, 2500);
+  if (myGen === jobGen && receipt === myReceipt) {
+    if (Date.now() < pollStopAt) {
+      pollTimer = setTimeout(pollJob, 2500);
+    } else {
+      receipt = '';
+      cancel.hidden = true;
+      announce('result', '状态跟踪已超时（5 分钟），请直接核对打印机。', 'warn');
+      update();
+    }
   }
 }
 
@@ -248,25 +307,38 @@ document.addEventListener('visibilitychange', () => {
 
 cancel.onclick = async () => {
   if (busy || !receipt) return;
+  const myGen = jobGen;
+  const myReceipt = receipt;
   busy = cancel.disabled = true;
   update();
   try {
     const r = await fetch('/api/cancel', {method:'POST', headers:{
-      'X-Print-Request':'local', 'X-Print-Receipt':receipt
+      'X-Print-Request':'local', 'X-Print-Receipt': myReceipt
     }});
+    if (myGen !== jobGen || receipt !== myReceipt) return;
     if (r.ok) {
       stopPoll();
+      receipt = '';
+      cancel.hidden = true;
       announce('result','已取消队列任务，已送入打印机的页面可能继续打印。','success');
     } else {
+      let body = null;
       let msg = '未能取消，任务可能已完成或撤销权限已过期。';
       try {
-        const body = await r.json();
+        body = await r.json();
+        if (myGen !== jobGen || receipt !== myReceipt) return;
         if (body && body.message) msg = '未能取消：' + body.message;
       } catch {}
       announce('result', msg, 'error');
+      const shouldClear = r.status === 403 || r.status === 404 || (r.status === 409 && body && body.done === true);
+      if (shouldClear) {
+        stopPoll();
+        receipt = '';
+        cancel.hidden = true;
+      }
     }
-    if (r.status !== 503) { stopPoll(); receipt = ''; cancel.hidden = true; }
   } catch {
+    if (myGen !== jobGen || receipt !== myReceipt) return;
     announce('result','连接中断，取消结果未知，请核对打印机。','error');
   } finally {
     busy = cancel.disabled = false;
@@ -382,7 +454,10 @@ choices.forEach(r => { r.onchange = () => { syncOptions(); update(); }; });
 paperTypeSel.onchange = () => {
   const cur = selected();
   const opts = cur ? printerOptions[cur.value] : null;
-  if (opts) rebuildQuality(opts, qualitySel.value);
+  if (opts) {
+    rebuildPaperSizes(opts, paperSize.value);
+    rebuildQuality(opts, qualitySel.value);
+  }
   updateOptNote();
 };
 [paperSize, colorSel, qualitySel, fitCheck, ecoCheck, copiesSel].forEach(el => {
@@ -396,7 +471,10 @@ document.querySelector('form').onsubmit = async e => {
   const model = selected().value, f = file.files[0];
   const qs = buildPrintQuery(model);
   busy = true;
+  jobGen += 1;
   stopPoll();
+  receipt = '';
+  cancel.hidden = true;
   [refresh, file, copiesSel, byId('devices'), paperSize, colorSel, qualitySel, paperTypeSel, fitCheck, ecoCheck].forEach(c => { c.disabled = true; });
   announce('result','正在提交，请勿重复操作…');
   update();
