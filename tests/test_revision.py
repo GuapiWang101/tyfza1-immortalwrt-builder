@@ -215,6 +215,7 @@ mock_service() {
         handler = app.Handler.__new__(app.Handler)
         handler.reply = lambda code, _: code
         handler.server = type('TestServer', (), {
+            'queues': {'brother': '1'},
             'receipts': {
                 'exp': (1, 'u1', 'brother-1'),
                 'gone': (99, 'u2', 'brother-2'),
@@ -227,7 +228,8 @@ mock_service() {
             self.assertNotIn('exp', handler.server.receipts)
 
             handler.headers = {'X-Print-Receipt': 'gone'}
-            with patch.object(app.subprocess, 'run', side_effect=subprocess.CalledProcessError(1, ['cancel'])):
+            with patch.object(app.subprocess, 'run', side_effect=subprocess.CalledProcessError(1, ['cancel'])), \
+                 patch.object(app, 'query_job_status', return_value=(404, {'done': True, 'message': '任务记录已过期'})):
                 self.assertEqual(handler.cancel(), 409)
             self.assertNotIn('gone', handler.server.receipts)
 
@@ -293,7 +295,9 @@ mock_service() {
         script = (ROOT / 'files/usr/sbin/ty-mobile').read_text()
         cleanup_body = script.split('cleanup() {')[1].split('\n}\n')[0]
         self.assertLess(cleanup_body.index('umount -l "$root/tmp"'), cleanup_body.index('clear_jobs'))
-        self.assertIn('flock -w 22 8', script)
+        self.assertNotIn('flock -w', script)
+        self.assertIn('until flock -n 8; do', script)
+        self.assertIn('ports.json', script)
         self.assertFalse((ROOT / 'files/www/iptv.m3u8').exists())
 
 
