@@ -131,7 +131,10 @@ permissions:
   actions: read
 jobs:
   build:
-    if: github.event.repository.private == true
+    if: >-
+      github.event.repository.private == true ||
+      (github.repository == 'GuapiWang101/tyfza1-immortalwrt-builder' &&
+       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     # ponwrt 走 ImmortalWrt 主线（内核 6.18），用 24.04 而非模板默认的 22.04：
     # 22.04 的 gcc-11 / python3.10 编 6.18 内核与新版 host 工具时会踩坑
     runs-on: ubuntu-24.04
