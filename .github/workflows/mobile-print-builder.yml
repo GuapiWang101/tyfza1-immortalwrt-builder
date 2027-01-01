@@ -52,17 +52,40 @@ jobs:
       - name: Smoke test ARM64 container (offline)
         run: |
           set -euo pipefail
+          LAN_ADDR=192.168.250.1
+          # 先用独立 holder 容器占住 network none 命名空间，便于在启动 cupsd 前配置临时非回环地址
           docker run -d --platform linux/arm64 --network none --read-only \
             --tmpfs /jobs:uid=7,gid=7,mode=700 --tmpfs /tmp \
-            --name ty-check ty-mobile:local 127.0.0.2 brother=1 epson=0
+            --name ty-check --entrypoint /usr/bin/sleep ty-mobile:local infinity
           trap 'docker logs ty-check || true; docker rm -f ty-check >/dev/null 2>&1 || true' EXIT
 
+          # 只在该容器自身的网络命名空间内创建临时 br-lan（文档网段 192.168.250.1/24），不对外发布；
+          # CUPS valid_host 对回环来源只接受 localhost/127.0.0.1/[::1]，因此不能用 127.0.0.2 冒充 LAN。
+          pid=0
+          for _ in 1 2 3 4 5; do
+            pid=$(docker inspect -f '{{.State.Pid}}' ty-check 2>/dev/null || echo 0)
+            [ "${pid:-0}" -gt 0 ] && break
+            sleep 1
+          done
+          [ "${pid:-0}" -gt 0 ] || { echo "::error::ty-check 容器未运行"; exit 1; }
+          sudo nsenter -t "$pid" -n ip link set lo up
+          if ! sudo nsenter -t "$pid" -n ip link add br-lan type dummy 2>/dev/null; then
+            sudo nsenter -t "$pid" -n ip link add br-lan type veth peer name ty-lan-peer
+            sudo nsenter -t "$pid" -n ip link set ty-lan-peer up
+          fi
+          sudo nsenter -t "$pid" -n ip addr add "$LAN_ADDR/24" dev br-lan
+          sudo nsenter -t "$pid" -n ip link set br-lan up
+
+          # 与生产一致，以 LAN 地址启动移动打印服务（cupsd 随 main.py 启动）
+          docker exec -d ty-check /usr/bin/python3 -IB /opt/print/main.py "$LAN_ADDR" brother=1 epson=0
+
           # 等待 cupsd 与 HTTP 服务启动，并实证端口未监听时返回 503 + port_down
-          docker exec ty-check python3 -c '
-          import http.client, json, time
+          LAN_ADDR="$LAN_ADDR" docker exec -e LAN_ADDR ty-check python3 -c '
+          import http.client, json, os, time
+          addr = os.environ["LAN_ADDR"]
           for i in range(40):
               try:
-                  c = http.client.HTTPConnection("127.0.0.2", 8632, timeout=3)
+                  c = http.client.HTTPConnection(addr, 8632, timeout=3)
                   c.request("GET", "/api/health")
                   r = c.getresponse()
                   body = json.loads(r.read().decode("utf-8"))
@@ -80,9 +103,10 @@ jobs:
           '
 
           # 实证未授权查询 /api/job 被拒，且断链状态下提交直接返回 503 + 中文 error
-          docker exec ty-check python3 -c '
-          import http.client, json
-          c = http.client.HTTPConnection("127.0.0.2", 8632, timeout=5)
+          LAN_ADDR="$LAN_ADDR" docker exec -e LAN_ADDR ty-check python3 -c '
+          import http.client, json, os
+          addr = os.environ["LAN_ADDR"]
+          c = http.client.HTTPConnection(addr, 8632, timeout=5)
           c.request("GET", "/api/job")
           r = c.getresponse()
           r.read()
@@ -95,30 +119,36 @@ jobs:
           c.close()
           '
 
-          # 启动临时 9100/9101 监听确认 /api/health 返回 200，然后退出监听再跑官方 smoke.py
-          docker exec ty-check python3 -c '
-          import http.client, json, socket
+          # 启动临时 9100/9101 监听，等待队列门控自动开放对应槽位后确认 /api/health 返回 200
+          LAN_ADDR="$LAN_ADDR" docker exec -e LAN_ADDR ty-check python3 -c '
+          import http.client, json, os, socket, time
+          addr = os.environ["LAN_ADDR"]
           s0 = socket.socket(); s0.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s0.bind(("127.0.0.1", 9100)); s0.listen(1)
           s1 = socket.socket(); s1.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s1.bind(("127.0.0.1", 9101)); s1.listen(1)
           try:
-              c = http.client.HTTPConnection("127.0.0.2", 8632, timeout=5)
-              c.request("GET", "/api/health")
-              r = c.getresponse()
-              body = json.loads(r.read().decode("utf-8"))
-              c.close()
+              body, r = {}, None
+              for _ in range(30):
+                  c = http.client.HTTPConnection(addr, 8632, timeout=5)
+                  c.request("GET", "/api/health")
+                  r = c.getresponse()
+                  body = json.loads(r.read().decode("utf-8"))
+                  c.close()
+                  if r.status == 200 and sorted(body.get("queues", [])) == ["brother", "epson"]:
+                      break
+                  time.sleep(0.5)
               assert r.status == 200 and sorted(body["queues"]) == ["brother", "epson"], (r.status, body)
               assert body["printers"]["brother"]["options"]["color"]["locked"] is True
               assert body["printers"]["epson"]["options"]["color"]["locked"] is False
               assert body["printers"]["brother"]["ready"] is True
               print("OK: online 200 + options verified:", sorted(body["queues"]))
-              c = http.client.HTTPConnection("127.0.0.2", 8632, timeout=5)
+              c = http.client.HTTPConnection(addr, 8632, timeout=5)
               c.request("POST", "/api/print/brother/1?color=color", b"%PDF-1.4\n", {"Content-Type": "application/pdf", "X-Print-Request": "local"})
               r = c.getresponse()
               bad = json.loads(r.read().decode("utf-8"))
               c.close()
               assert r.status == 400 and bad.get("error"), (r.status, bad)
               print("OK: invalid print option 400 verified:", bad)
-              c = http.client.HTTPConnection("127.0.0.2", 8632, timeout=5)
+              c = http.client.HTTPConnection(addr, 8632, timeout=5)
               c.request("POST", "/api/print/epson/1?paper_type=ENV&paper_size=T4X6FULL", b"%PDF-1.4\n", {"Content-Type": "application/pdf", "X-Print-Request": "local"})
               r = c.getresponse()
               bad2 = json.loads(r.read().decode("utf-8"))
@@ -129,8 +159,8 @@ jobs:
               s0.close(); s1.close()
           '
 
-          # 运行完整官方 smoke.py（中文字形、取消权限、PDF/JPEG/PNG/PWG/URF 渲染输出）
-          docker exec -i -e HOME=/tmp ty-check python3 - < mobile-print/smoke.py
+          # 运行完整官方 smoke.py（中文字形、真实非回环 LAN 与回环 IPP 取消、门控离线拒绝、PDF/JPEG/PNG/PWG/URF 渲染输出）
+          docker exec -i -e HOME=/tmp -e TY_TEST_LAN="$LAN_ADDR" ty-check python3 - < mobile-print/smoke.py
 
       - name: Upload ty-mobile artifacts
         uses: actions/upload-artifact@v4

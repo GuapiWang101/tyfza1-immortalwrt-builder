@@ -16,7 +16,8 @@ def verify_root(read, listing):
                "usr/libexec/ty-storage", "usr/sbin/ty-print", "etc/init.d/ty-printers",
                "etc/init.d/ty-logs", "etc/init.d/ksmbd", "etc/init.d/transmission",
                "etc/init.d/wsdd2", "etc/uci-defaults/99-ty-usb",
-               "etc/hotplug.d/block/95-ty-storage", "etc/hotplug.d/usbmisc/20-p910nd")
+               "etc/hotplug.d/block/95-ty-storage", "etc/hotplug.d/usbmisc/20-p910nd",
+               "etc/init.d/p910nd", "etc/init.d/cupsd")
     for path in scripts:
         require(re.search(r"(?m)^-..x.*squashfs-root/" + re.escape(path) + "$", listing),
                 f"脚本缺失或不可执行 {path}")
@@ -35,6 +36,14 @@ def verify_root(read, listing):
     require(b"ports.json" in ty_mobile, "ty-mobile 缺少宿主机 ports.json 状态同步逻辑")
     require(b"sync_avahi" in ty_mobile and b"parse_ready_queues" in ty_mobile,
             "ty-mobile 缺少动态 AirPrint 广播同步逻辑")
+    require(b'procd_open_instance "$section"' in read("etc/init.d/p910nd"),
+            "p910nd 缺少稳定唯一 procd 实例名")
+    cupsd_init = read("etc/init.d/cupsd")
+    require(b"USE_PROCD=1" in cupsd_init and b"host-cupsd" in cupsd_init,
+            "宿主 cupsd 未使用独立 procd 实例")
+    require(b"reload_service()" in cupsd_init and b"procd_send_signal cupsd host-cupsd HUP" in cupsd_init,
+            "宿主 cupsd 缺少 procd 重载实现")
+    require(b"/var/run/cups" in cupsd_init, "宿主 cupsd 缺少 /var/run/cups 目录创建")
     require(re.search(r"(?m)^l.*squashfs-root/usr/bin/flock -> (\.\./\.\./bin/busybox|/bin/busybox|busybox)$", listing),
             "usr/bin/flock 未指向 busybox")
     require(b"[-sxun]" in read("bin/busybox"), "BusyBox 未启用兼容的 flock -n 支持")

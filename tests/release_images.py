@@ -11,6 +11,7 @@ import zlib
 from pathlib import Path
 
 BOARD = 'tianyi_tyfza1_2p5g'
+TARGET = 'taurus/generic'
 
 
 def check(ok, reason):
@@ -93,7 +94,9 @@ def kernel_bytes(compressed, compression=b'gzip'):
     return raw
 
 
-def verify_fit(data, devices, recovery):
+def verify_fit(data, devices, recovery, board=BOARD, target=TARGET):
+    check(isinstance(devices, list) and devices and all(isinstance(d, str) and d for d in devices),
+          '目标机型 supported_devices 类型无效')
     nodes = parse_fdt(data)
     config = nodes['/configurations/' + nodes['/configurations']['default'].rstrip(b'\0').decode()]
 
@@ -121,21 +124,37 @@ def verify_fit(data, devices, recovery):
         fs = part('loadables', b'filesystem')
         check(fs.startswith(b'hsqs') and 96 < struct.unpack_from('<Q', fs, 40)[0] <= len(fs),
               'SquashFS 长度无效')
-        verify_fw_trailer(data, compatible[0])
+        verify_fw_trailer(data, compatible[0], board=board, target=target)
 
 
-def verify_fw_trailer(data, expected_compat):
-    """校验 OpenWrt fwtool FWx0 尾部元数据 CRC32 与 supported_devices JSON。"""
+def verify_fw_trailer(data, expected_compat, board=BOARD, target=TARGET):
+    """校验 OpenWrt fwtool FWx0 尾部元数据 CRC32 与关键字段类型/取值。
+
+    board/target 必须对应当前打包的机型：stage() 按 profiles.json 的当前 board 传入，
+    不再把 TYFZA1 写死为所有 profile 的唯一目标。
+    """
     check(len(data) >= 32, '升级元数据过短')
     magic, crc, typ, pad, size = struct.unpack('>4sIB3sI', data[-16:])
-    check(magic == b'FWx0' and typ == 1 and 24 < size <= 4096 and size <= len(data),
+    check(magic == b'FWx0' and typ == 1 and pad == b'\x00\x00\x00'
+          and 24 < size <= 4096 and size <= len(data),
           'FWx0 元数据头部无效')
     actual_crc = (zlib.crc32(data[:-16]) ^ 0xffffffff) & 0xffffffff
     check(actual_crc == crc, f'FWx0 元数据 CRC32 校验失败: {actual_crc:08x} != {crc:08x}')
     payload_bytes = data[len(data) - size + 8:-16]
     meta = json.loads(payload_bytes.decode('utf-8'))
-    check(isinstance(meta, dict) and expected_compat in meta.get('supported_devices', []),
-          '升级元数据 supported_devices 不匹配')
+    check(isinstance(meta, dict), '升级元数据不是 JSON 对象')
+    for key in ('metadata_version', 'compat_version'):
+        check(isinstance(meta.get(key), str) and meta[key], f'升级元数据 {key} 无效')
+    devices = meta.get('supported_devices')
+    check(isinstance(devices, list) and devices and all(isinstance(d, str) and d for d in devices),
+          '升级元数据 supported_devices 类型无效')
+    check(expected_compat in devices, '升级元数据 supported_devices 不匹配')
+    version = meta.get('version')
+    check(isinstance(version, dict), '升级元数据 version 类型无效')
+    for key in ('dist', 'version', 'revision', 'target', 'board'):
+        check(isinstance(version.get(key), str) and version[key], f'升级元数据 version.{key} 无效')
+    check(version['target'] == target, f'升级元数据 target 不匹配: {version["target"]!r} != {target!r}')
+    check(version['board'] == board, f'升级元数据 board 不匹配: {version["board"]!r} != {board!r}')
 
 
 def stage(folder, output, profile):
@@ -159,8 +178,8 @@ def stage(folder, output, profile):
     if profile != 'all':
         profiles = {profile: profiles[profile]}
         meta['profiles'] = profiles
-    if profile in (BOARD, 'all'):
-        check(BOARD in profiles, '缺少 TYFZA1 2.5G')
+    if profile == 'all':
+        check(profiles, 'profiles.json 未包含任何机型')
     accepted = set()
     for board, entry in profiles.items():
         keep = []
@@ -172,11 +191,11 @@ def stage(folder, output, profile):
             try:
                 data = checked(name)
                 check(image['size'] == len(data) and image['sha256'] == sums[name], '镜像清单不一致')
-                verify_fit(data, entry['supported_devices'], recovery)
+                verify_fit(data, entry['supported_devices'], recovery, board=board, target=TARGET)
             except (ValueError, KeyError, struct.error, OSError, EOFError, zlib.error) as error:
                 if not recovery:
                     raise
-                print(f'::warning::拒绝发布恢复镜像 {name}，原因 {error}')
+                print(f'::warning::{board} 拒绝发布恢复镜像 {name}，原因 {error}')
                 continue
             keep.append(image)
             accepted.add(name)

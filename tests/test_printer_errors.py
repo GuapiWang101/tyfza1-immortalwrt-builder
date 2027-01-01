@@ -9,6 +9,7 @@ import struct
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -25,7 +26,7 @@ def build_ipp_response(status_code, attrs):
     body = bytearray(struct.pack('>BBHIB', 2, 0, status_code, 1, 0x04))
     for tag, name, value in attrs:
         if tag in (0x21, 0x23):
-            raw_val = struct.pack('>I', value)
+            raw_val = struct.pack('>i', value)
         elif tag == 0x22:
             raw_val = b'\x01' if value else b'\x00'
         else:
@@ -40,12 +41,18 @@ class PrinterErrorReportingTest(unittest.TestCase):
         cfg = (APP / 'cupsd.conf').read_text(encoding='utf-8')
         self.assertIn('PreserveJobHistory 120', cfg)
         self.assertIn('PreserveJobFiles No', cfg)
-        for header in ('<Location /admin>', '<Limit CUPS-Get-Document Cancel-Jobs Cancel-My-Jobs>', '<Limit All>'):
+        # 局域网视为完全可信网络：移动 CUPS 不设认证、属主拦截或管理限制
+        self.assertNotIn('AuthType', cfg)
+        self.assertNotIn('Require user', cfg)
+        self.assertNotIn('Deny from all', cfg)
+        for header in ('<Location />', '<Location /admin>'):
             self.assertIn(header, cfg)
             block = cfg.split(header, 1)[1].split('</', 1)[0]
-            self.assertIn('AuthType Basic', block)
-            self.assertIn('Require user @SYSTEM', block)
-            self.assertIn('Deny from all', block)
+            self.assertIn('Allow from localhost', block)
+            self.assertIn('Allow from @IF(br-lan)', block)
+        policy = cfg.split('<Policy default>', 1)[1]
+        self.assertIn('<Limit All>', policy)
+        self.assertIn('Order deny,allow', policy)
 
     def test_ipp_parse_multivalue_and_bounds(self):
         raw = build_ipp_response(0x0000, [
@@ -91,12 +98,16 @@ class PrinterErrorReportingTest(unittest.TestCase):
             'on /jobs/spool/secret.pdf and /opt/print/private.conf '
             'from 192.168.1.9:8631 and [fe80::1]:8631 title="合同.pdf"'
         )
-        clean = app.sanitize_detail(raw_msg)
-        for leak in ('secret.pdf', 'private.conf', '192.168.1.9', 'fe80::1', 'web-0123456789abcdef', 'alice', 'bob', '合同.pdf'):
-            self.assertNotIn(leak, clean)
-        self.assertIn('[user]', clean)
-        self.assertIn('[path]', clean)
-        self.assertIn('[ip]', clean)
+        # 本版本按用户策略不做日志脱敏：完整保留原始可读诊断信息，仅清理控制字符
+        clean = app.clean_detail(raw_msg, 400)
+        for kept in ('secret.pdf', 'private.conf', '192.168.1.9', 'fe80::1',
+                     'web-0123456789abcdef', 'alice', 'bob', '合同.pdf'):
+            self.assertIn(kept, clean)
+        self.assertNotIn('[user]', clean)
+        self.assertNotIn('[path]', clean)
+        self.assertNotIn('[ip]', clean)
+        self.assertNotIn('[doc]', clean)
+        self.assertEqual(app.clean_detail('line1\n\tline2\x07'), 'line1 line2')
 
     def test_port_listening_proc_net_tcp(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -120,7 +131,7 @@ class PrinterErrorReportingTest(unittest.TestCase):
             os.utime(pjson, (old_ts, old_ts))
             self.assertIsNone(app.port_listening(9100, tcp_path=Path(tmp) / 'missing', ports_path=pjson))
 
-    def test_cups_log_watch_tracks_job_and_redacts_sink(self):
+    def test_cups_log_watch_tracks_job_and_keeps_full_diagnostics(self):
         watch = app.CupsLogWatch(max_entries=4, ttl=120)
         watch.register_job(12, 'brother')
         sink = io.StringIO()
@@ -132,12 +143,14 @@ class PrinterErrorReportingTest(unittest.TestCase):
         watch.pump(stream, sink=sink)
         out = sink.getvalue()
         self.assertIn('Scheduler is running.', out)
-        self.assertNotIn('abc.pdf', out)
-        self.assertNotIn('alice', out)
+        # 不做日志脱敏：stderr 与查询详情完整保留文档名、用户名与路径
+        self.assertIn('abc.pdf', out)
+        self.assertIn('alice', out)
         self.assertEqual(len(watch.entries), 2)
         jerr = watch.recent_for_job(12)
         self.assertIn('渲染失败', jerr['zh'])
-        self.assertNotIn('abc.pdf', jerr['detail'])
+        self.assertIn('abc.pdf', jerr['detail'])
+        self.assertIn('alice', jerr['detail'])
         qerr = watch.recent_for_queue('brother')
         self.assertIn('渲染失败', qerr['zh'])
         eerr = watch.recent_for_queue('epson')
@@ -233,7 +246,7 @@ class PrinterErrorReportingTest(unittest.TestCase):
         jinfo_neg = app._build_job_status(rec, {'job-state': [9], 'job-impressions-completed': [-1]})
         self.assertIsNone(jinfo_neg['pages_done'])
 
-        # P2-06: OOM 误报收紧、脱敏增强、超长 Job ID 不抛异常
+        # P2-06（按用户策略取消脱敏）：OOM 误报收紧、诊断原文保留、超长 Job ID 不抛异常
         self.assertEqual(app.translate_log_line('zoom factor changed'), '')
         self.assertEqual(app.translate_log_line('process killed by signal'), '')
         self.assertIn('内存不足', app.translate_log_line('oom-killer invoked'))
@@ -242,17 +255,17 @@ class PrinterErrorReportingTest(unittest.TestCase):
             'username alice job owned by "bob smith" from ::ffff:192.168.1.9%eth0 '
             'failed on "/jobs/my folder/a.pdf" and /tmp/dir with space/b.pdf for 2026.pdf'
         )
-        clean = app.sanitize_detail(raw)
-        for leak in ('alice', 'bob smith', '192.168.1.9', 'my folder', 'a.pdf', 'dir with space', 'b.pdf', '2026.pdf'):
-            self.assertNotIn(leak, clean)
-        self.assertIn('[doc]', clean)
+        clean = app.clean_detail(raw, 400)
+        for kept in ('alice', 'bob smith', '192.168.1.9', 'my folder', 'a.pdf', 'dir with space', 'b.pdf', '2026.pdf'):
+            self.assertIn(kept, clean)
+        self.assertNotIn('[doc]', clean)
         watch = app.CupsLogWatch()
         watch.ingest_line('E [31/Dec/2026:07:30:01 +0800] [Job ' + '9' * 30 + '] filter failed')
         self.assertEqual(len(watch.entries), 1)
         self.assertIsNone(watch.entries[0]['job_id'])
 
         # P2-06 + P2-04: 超长 Content-Length 返回 413/400 不抛 ValueError；读后超截止时间返回 408 不调 lp
-        def make_handler(length_val, body=b'%PDF-1.4\n'):
+        def make_handler(length_val, body=b'%PDF-1.4\n', rfile=None):
             h = app.Handler.__new__(app.Handler)
             out = []
             h.reply = lambda code, payload, mime='application/json': out.append((code, payload))
@@ -264,7 +277,7 @@ class PrinterErrorReportingTest(unittest.TestCase):
             msg['Content-Type'] = 'application/pdf'
             msg['Content-Length'] = length_val
             h.headers = msg
-            h.rfile = io.BytesIO(body)
+            h.rfile = io.BytesIO(body) if rfile is None else rfile
             h.connection = type('C', (), {'settimeout': lambda self, _: None})()
             h.server = type('S', (), {'hosts': {'192.168.1.1:8632'}, 'queues': {'brother': '1'}, 'receipts': {}, 'logwatch': None})()
             return h, out
@@ -276,13 +289,63 @@ class PrinterErrorReportingTest(unittest.TestCase):
         h2.do_POST()
         self.assertEqual(o2[-1][0], 400)
 
-        h3, o3 = make_handler('8', body=b'%PDF-1.4')
-        ticks = iter([0.0, 0.0, 31.0, 31.0])
-        with patch.object(app.time, 'monotonic', side_effect=lambda: next(ticks)), \
+        # P2-03: 绝对截止时间——慢速逐字节读取在虚拟第 30 秒立即返回 408，绝不漂移
+        clock = {'now': 0.0}
+
+        class SlowReader:
+            def __init__(self, data, step):
+                self.data = data
+                self.step = step
+            def read1(self, _n):
+                if not self.data:
+                    return b''
+                clock['now'] += self.step
+                head, self.data = self.data[:1], self.data[1:]
+                return head
+
+        h3, o3 = make_handler('8', rfile=SlowReader(b'%PDF-1.4', 5.0))
+        with patch.object(app.time, 'monotonic', side_effect=lambda: clock['now']), \
              patch.object(app.subprocess, 'run') as run_mock:
             h3.do_POST()
             run_mock.assert_not_called()
         self.assertEqual(o3[-1][0], 408)
+        self.assertEqual(clock['now'], 30.0)
+
+        # P2-03: 请求行/请求头绝对截止时间：每次底层 recv 前按剩余时间收缩超时
+        class SlowSock:
+            def __init__(self):
+                self.timeouts = []
+            def settimeout(self, value):
+                self.timeouts.append(value)
+            def recv_into(self, buf):
+                clock['now'] += 4.0
+                buf[0:1] = b'A'
+                return 1
+
+        clock['now'] = 0.0
+        sock = SlowSock()
+        reader = app.DeadlineReader(sock, 10.0)
+        buf = io.BufferedReader(reader, 64)
+        with patch.object(app.time, 'monotonic', side_effect=lambda: clock['now']):
+            with self.assertRaises(app.socket.timeout):
+                for _ in range(10):
+                    buf.read1(64)
+        self.assertEqual(sock.timeouts, [10.0, 6.0, 2.0])
+        self.assertEqual(clock['now'], 12.0)
+
+        # P3-01: RFC 8010 有符号 32 位 IPP 整数：-1 不得显示为 4294967295
+        signed = build_ipp_response(0x0000, [
+            (0x21, 'job-impressions-completed', -1),
+            (0x23, 'job-state', 9),
+        ])
+        status, attrs = app.parse_ipp(signed)
+        self.assertEqual(status, 0)
+        self.assertEqual(attrs['job-impressions-completed'], [-1])
+        rec2 = {'expires': app.time.monotonic() + 300, 'owner': 'u', 'job': 'brother-1', 'queue': 'brother', 'job_id': 1, 'terminal': None}
+        jinfo_signed = app._build_job_status(rec2, attrs)
+        self.assertIsNone(jinfo_signed['pages_done'])
+        self.assertEqual(jinfo_signed['state'], 'completed')
+        self.assertNotIn('4294967295', jinfo_signed['message'])
 
         # P2-04: BoundedThreadingHTTPServer handle_error 不泄露客户端 IP
         srv = app.BoundedThreadingHTTPServer.__new__(app.BoundedThreadingHTTPServer)
@@ -517,6 +580,60 @@ class PrinterErrorReportingTest(unittest.TestCase):
         self.assertIn('AbortController', js)
         proc = subprocess.run(['node', '--check', str(js_path)], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
+    def test_local_health_slots_reserved_from_slow_uploads(self):
+        """P2-03：慢上传占满普通请求槽位时，本机健康检查仍能立即获得独立槽位。"""
+        release = threading.Event()
+        handled = []
+        handled_lock = threading.Lock()
+
+        class SlowHandler:
+            def __init__(self, request, client_address, server):
+                with handled_lock:
+                    handled.append(client_address[0])
+                release.wait(5)
+
+        class FakeRequest:
+            def __init__(self):
+                self.sent = b''
+            def settimeout(self, _):
+                pass
+            def sendall(self, data):
+                self.sent += data
+            def shutdown(self, how=None):
+                pass
+            def close(self):
+                pass
+
+        srv = app.BoundedThreadingHTTPServer(('127.0.0.1', 0), SlowHandler,
+                                             max_requests=1, max_uploads=1, max_local=1)
+        self.addCleanup(srv.server_close)
+
+        def wait_for(host):
+            deadline = time.time() + 3
+            while time.time() < deadline:
+                with handled_lock:
+                    if host in handled:
+                        return True
+                time.sleep(0.01)
+            return False
+
+        try:
+            remote = FakeRequest()
+            srv.process_request(remote, ('192.168.1.50', 40001))
+            self.assertTrue(wait_for('192.168.1.50'))
+            # 普通槽位已被慢上传占用，本机请求仍被接纳（独立槽位，不返回 503）
+            local = FakeRequest()
+            srv.process_request(local, ('127.0.0.1', 40002))
+            self.assertTrue(wait_for('127.0.0.1'))
+            self.assertEqual(local.sent, b'')
+            # 第二个远程连接在普通槽位耗尽时收到 503
+            remote2 = FakeRequest()
+            srv.process_request(remote2, ('192.168.1.51', 40003))
+            self.assertIn(b'503', remote2.sent)
+        finally:
+            release.set()
 
 
 if __name__ == '__main__':

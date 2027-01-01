@@ -1,5 +1,16 @@
+/etc/config/ty_mobile
+/etc/config/p910nd
+/etc/config/fstab
+/etc/config/samba4
+/etc/config/ksmbd
+/etc/config/transmission
+/etc/config/avahi-daemon
 /etc/cups/printers.conf
+/etc/cups/classes.conf
+/etc/cups/ppd
+/etc/cups/cupsd.conf
+/etc/cups/cups-files.conf
+/etc/avahi/avahi-daemon.conf
 /etc/avahi/services/ty-ipp0.service
 /etc/avahi/services/ty-ipp1.service
 /etc/avahi/services/ty-ipp2.service
-/etc/config/ty_mobile

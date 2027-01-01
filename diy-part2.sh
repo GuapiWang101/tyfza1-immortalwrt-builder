@@ -94,6 +94,8 @@ for name in (
     "etc/uci-defaults/99-ty-usb",
     "etc/hotplug.d/block/95-ty-storage",
     "etc/hotplug.d/usbmisc/20-p910nd",
+    "etc/init.d/p910nd",
+    "etc/init.d/cupsd",
 ):
     check_script(Path("files") / name)
 

@@ -34,7 +34,7 @@
    - **profile_custom**：一般留空；需要临时覆盖上面的选择时填写，当前仍需属于 workflow 的 `ALLOWED` 列表（上游新增机型要同步更新 workflow 选项与 `ALLOWED`）
    - **config_file**：`auto`（自动加载 `configs/rtl9617c.config`）
    - **reuse_toolchain**：`true`（默认）= 命中缓存跳过工具链；`false` = 强制重编工具链
-3. 跑完后在 **Releases** 里下载通过 `tests/release_images.py` 校验的镜像（如 `sysupgrade.itb`；无有效 ARM64 Linux 内核的异常 `-recovery.itb` 会被自动拦截隔离，不随 Release 发布），或在本轮 Actions 页面底部下载 Artifacts。注：`*.manifest` 为 OpenWrt 构建阶段基础清单，`rootfs-installed.txt` 从已验签 `sysupgrade.itb` 内的 `lib/apk/db/installed` 提取，包含全部 `PER_DEVICE_ROOTFS` 机型专属包（排查装包以 `rootfs-installed.txt` 为准）。
+3. 跑完后在 **Releases** 里下载通过 `tests/release_images.py` 校验的镜像（如 `sysupgrade.itb`；无有效 ARM64 Linux 内核的异常 `-recovery.itb` 会被自动拦截隔离，不随 Release 发布），或在本轮 Actions 页面底部下载 Artifacts。注：`*.manifest` 为 OpenWrt 构建阶段基础清单，`rootfs-installed.txt` 从已通过完整性校验的 `sysupgrade.itb` 内的 `lib/apk/db/installed` 提取，包含全部 `PER_DEVICE_ROOTFS` 机型专属包（排查装包以 `rootfs-installed.txt` 为准）。该处的“校验”仅指 SHA-256 摘要与 FIT 载荷 CRC32/SHA-1 摘要、FWx0 尾部元数据 CRC32 校验；FIT 中没有密码学签名节点，因此不构成发布来源的真实性认证。
 
 ### 想单独先把工具链编好
 

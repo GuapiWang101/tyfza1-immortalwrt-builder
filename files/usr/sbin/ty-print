@@ -5,6 +5,16 @@ slots='0 1 2'
 sys=/sys/class/usbmisc
 usb=/dev/usb
 slot_ok() { case "$1" in 0|1|2) return 0;; *) return 1;; esac; }
+lock_dir() {
+	# 锁文件统一放入仅 root 可访问的目录，拒绝符号链接与非 0700 权限。
+	local d=/var/lock/ty-usb
+	[ -d /var/lock ] || mkdir -p /var/lock 2>/dev/null || [ -d /var/lock ] || return 1
+	[ ! -L "$d" ] || return 1
+	[ -d "$d" ] || mkdir -m 0700 "$d" 2>/dev/null || [ -d "$d" ] || return 1
+	[ ! -L "$d" ] && [ -d "$d" ] || return 1
+	[ "$(ls -ld "$d" | cut -c1-10)" = "drwx------" ] || return 1
+	[ "$(ls -nd "$d" | awk '{print $3}')" = "$(id -u)" ] || return 1
+}
 identity() {
 	local node parent vid pid serial key
 	case "$1" in lp[0-9]|lp[0-9][0-9]) ;; *) return 1;; esac
@@ -216,8 +226,8 @@ usage() {
 }
 main() {
 	local result=0
-	mkdir -p /var/lock
-	exec 9>/var/lock/ty-print.lock
+	lock_dir || { echo '无法创建 root 专属锁目录' >&2; exit 1; }
+	exec 9>/var/lock/ty-usb/ty-print.lock
 	flock -x 9
 	case "${1:-}" in
 		list)

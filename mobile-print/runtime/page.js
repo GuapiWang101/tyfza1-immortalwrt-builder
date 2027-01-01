@@ -9,9 +9,47 @@ const paperSize = byId('paper-size'), colorSel = byId('color'), qualitySel = byI
 const paperTypeSel = byId('paper-type'), fitCheck = byId('fit'), ecoCheck = byId('economode');
 const ecoWrap = byId('economode-wrap'), qualityWarn = byId('quality-warn'), optNote = byId('opt-note');
 const copiesSel = byId('copies');
-let busy = false, valid = false, mime = '', receipt = '', pollTimer = null, pollStopAt = 0;
+let submitting = false, canceling = false, refreshing = false;
+let valid = false, mime = '', receipt = '', pollTimer = null, pollStopAt = 0;
 let jobGen = 0, pollAbort = null, healthSeq = 0, healthAbort = null;
+let available = new Set();
 let printerOptions = {}, lastOptModel = '';
+
+const PREFS_KEY = 'ty-print-prefs-v1';
+function loadPrefs() {
+  try {
+    const raw = localStorage.getItem(PREFS_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch (e) {
+    return {};
+  }
+}
+function savePrefs() {
+  try {
+    localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+  } catch (e) {
+    // 隐私模式或存储不可用时静默降级为仅本次会话生效
+  }
+}
+let prefs = loadPrefs();
+function modelPrefs(model) {
+  const entry = prefs[model];
+  return entry && typeof entry === 'object' && !Array.isArray(entry) ? entry : {};
+}
+function rememberOptions(model) {
+  if (!model || !printerOptions[model]) return;
+  prefs[model] = {
+    paper_size: paperSize.value,
+    color: colorSel.value,
+    quality: qualitySel.value,
+    paper_type: paperTypeSel.value,
+    fit: !!fitCheck.checked,
+    economode: !!ecoCheck.checked,
+    copies: copiesSel.value,
+  };
+  savePrefs();
+}
 
 function withTimeout(timeoutMs, externalSignal) {
   const controller = new AbortController();
@@ -96,54 +134,35 @@ function updateOptNote() {
   optNote.textContent = parts.filter(Boolean).join(' · ');
 }
 
-function syncOptionControls() {
-  const cur = selected();
-  const model = cur ? cur.value : '';
-  const opts = model ? printerOptions[model] : null;
-  const hasOpts = !!opts;
-  paperSize.disabled = busy || !hasOpts;
-  qualitySel.disabled = busy || !hasOpts;
-  paperTypeSel.disabled = busy || !hasOpts;
-  fitCheck.disabled = busy || !hasOpts;
-  copiesSel.disabled = busy;
-  if (hasOpts) {
-    colorSel.disabled = busy || !!(opts.color && opts.color.locked);
-    const hasEco = !!opts.economode;
-    ecoWrap.hidden = !hasEco;
-    ecoCheck.disabled = busy || !hasEco;
-    if (!hasEco) ecoCheck.checked = false;
-  } else {
-    colorSel.disabled = true;
-    ecoWrap.hidden = true;
-    ecoCheck.disabled = true;
-  }
-  updateOptNote();
-}
-
 function syncOptions() {
   const cur = selected();
   const model = cur ? cur.value : '';
   const opts = model ? printerOptions[model] : null;
   if (!model || !opts) {
     lastOptModel = '';
-    syncOptionControls();
+    update();
     return;
   }
   const sameModel = model === lastOptModel;
+  const saved = modelPrefs(model);
   const prevSize = paperSize.value;
   const prevColor = colorSel.value;
   const prevType = paperTypeSel.value;
   const prevQual = qualitySel.value;
-  fillSelect(colorSel, opts.color && opts.color.choices, sameModel ? prevColor : (opts.color && opts.color.default), opts.color && opts.color.default);
-  fillSelect(paperTypeSel, opts.paper_type && opts.paper_type.choices, prevType, opts.paper_type && opts.paper_type.default);
-  rebuildPaperSizes(opts, prevSize);
-  rebuildQuality(opts, sameModel ? prevQual : (opts.quality && opts.quality.default));
+  const pickSaved = (key, current, fallback) => (sameModel ? current : (typeof saved[key] === 'string' ? saved[key] : fallback));
+  fillSelect(colorSel, opts.color && opts.color.choices,
+    pickSaved('color', prevColor, opts.color && opts.color.default), opts.color && opts.color.default);
+  fillSelect(paperTypeSel, opts.paper_type && opts.paper_type.choices,
+    pickSaved('paper_type', prevType, undefined), opts.paper_type && opts.paper_type.default);
+  rebuildPaperSizes(opts, pickSaved('paper_size', prevSize, undefined));
+  rebuildQuality(opts, pickSaved('quality', prevQual, opts.quality && opts.quality.default));
   if (!sameModel) {
-    fitCheck.checked = opts.fit ? !!opts.fit.default : true;
-    ecoCheck.checked = opts.economode ? !!opts.economode.default : false;
+    fitCheck.checked = typeof saved.fit === 'boolean' ? saved.fit : (opts.fit ? !!opts.fit.default : true);
+    ecoCheck.checked = typeof saved.economode === 'boolean' ? saved.economode : (opts.economode ? !!opts.economode.default : false);
+    if (typeof saved.copies === 'string' && ['1', '2', '3'].includes(saved.copies)) copiesSel.value = saved.copies;
   }
   lastOptModel = model;
-  syncOptionControls();
+  update();
 }
 
 function buildPrintQuery(model) {
@@ -257,7 +276,7 @@ function showJobPayload(data) {
 
 async function pollJob() {
   stopPoll();
-  if (!receipt) return;
+  if (!receipt || submitting || canceling) return;
   if (Date.now() > pollStopAt) {
     receipt = '';
     cancel.hidden = true;
@@ -280,14 +299,14 @@ async function pollJob() {
       headers: {'X-Print-Receipt': myReceipt},
       signal: reqTimeout.signal
     });
-    if (myGen !== jobGen || receipt !== myReceipt || controller.signal.aborted) return;
+    if (myGen !== jobGen || receipt !== myReceipt || canceling || submitting || controller.signal.aborted) return;
     if (r.status === 403 || r.status === 404) {
       let msg = r.status === 404 ? '任务记录已过期，请直接核对打印机。' : '查询凭据已过期，请直接核对打印机。';
       try {
         const body = await r.json();
         if (body && body.message) msg = body.message;
       } catch {}
-      if (myGen !== jobGen || receipt !== myReceipt || controller.signal.aborted) return;
+      if (myGen !== jobGen || receipt !== myReceipt || canceling || submitting || controller.signal.aborted) return;
       stopPoll();
       receipt = '';
       cancel.hidden = true;
@@ -297,7 +316,7 @@ async function pollJob() {
     }
     if (r.ok) {
       const data = await r.json();
-      if (myGen !== jobGen || receipt !== myReceipt || controller.signal.aborted) return;
+      if (myGen !== jobGen || receipt !== myReceipt || canceling || submitting || controller.signal.aborted) return;
       showJobPayload(data);
       if (data.done) return;
     }
@@ -308,7 +327,7 @@ async function pollJob() {
     reqTimeout.done();
     if (pollAbort === controller) pollAbort = null;
   }
-  if (myGen === jobGen && receipt === myReceipt && !controller.signal.aborted) {
+  if (myGen === jobGen && receipt === myReceipt && !canceling && !submitting && !controller.signal.aborted) {
     if (Date.now() < pollStopAt) {
       pollTimer = setTimeout(pollJob, 2500);
     } else {
@@ -321,15 +340,17 @@ async function pollJob() {
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && receipt && Date.now() < pollStopAt) pollJob();
+  if (!document.hidden && receipt && !submitting && !canceling && Date.now() < pollStopAt) pollJob();
 });
 
 cancel.onclick = async () => {
-  if (busy || !receipt) return;
+  if (submitting || canceling || !receipt) return;
   const myGen = jobGen;
   const myReceipt = receipt;
   const reqTimeout = withTimeout(10000);
-  busy = cancel.disabled = true;
+  canceling = true;
+  // 取消期间暂停轮询，避免迟到的轮询 403 覆盖取消结果；失败时在 finally 中恢复同一凭据轮询。
+  stopPoll();
   update();
   try {
     const r = await fetch('/api/cancel', {
@@ -364,7 +385,10 @@ cancel.onclick = async () => {
     announce('result','连接中断或超时，取消结果未知，请核对打印机。','error');
   } finally {
     reqTimeout.done();
-    busy = false;
+    canceling = false;
+    if (myGen === jobGen && receipt === myReceipt && receipt) {
+      pollTimer = setTimeout(pollJob, 1500);
+    }
     update();
   }
 };
@@ -394,11 +418,38 @@ function resetFile() {
   byId('size').textContent = 'PDF、JPEG 或 PNG，最大 16 MiB';
 }
 
+// 单一状态计算函数：提交态、取消态、刷新态统一决定所有控件禁用状态。
 function update() {
-  byId('warn').hidden = selected()?.value !== 'epson';
-  syncOptionControls();
-  send.disabled = busy || !valid || !selected();
-  cancel.disabled = busy || !receipt;
+  const cur = selected();
+  const model = cur ? cur.value : '';
+  const opts = model ? printerOptions[model] : null;
+  const hasOpts = !!opts;
+  const locked = submitting;
+  byId('warn').hidden = model !== 'epson';
+  choices.forEach(r => { r.disabled = submitting || refreshing || !available.has(r.value); });
+  send.disabled = submitting || canceling || refreshing || !valid || !selected();
+  cancel.disabled = submitting || canceling || !receipt;
+  refresh.disabled = submitting || refreshing;
+  file.disabled = submitting;
+  const devices = byId('devices');
+  if (devices) devices.disabled = submitting;
+  copiesSel.disabled = submitting;
+  paperSize.disabled = locked || !hasOpts;
+  qualitySel.disabled = locked || !hasOpts;
+  paperTypeSel.disabled = locked || !hasOpts;
+  fitCheck.disabled = locked || !hasOpts;
+  if (hasOpts) {
+    colorSel.disabled = locked || !!(opts.color && opts.color.locked);
+    const hasEco = !!opts.economode;
+    ecoWrap.hidden = !hasEco;
+    ecoCheck.disabled = locked || !hasEco;
+    if (!hasEco) ecoCheck.checked = false;
+  } else {
+    colorSel.disabled = true;
+    ecoWrap.hidden = true;
+    ecoCheck.disabled = true;
+  }
+  updateOptNote();
 }
 
 async function queues(keepDiag = false) {
@@ -407,8 +458,7 @@ async function queues(keepDiag = false) {
   const controller = new AbortController();
   const reqTimeout = withTimeout(8000, controller.signal);
   healthAbort = controller;
-  refresh.disabled = true;
-  choices.forEach(r => { r.disabled = true; });
+  refreshing = true;
   update();
   announce('connection', '正在获取打印队列…');
   try {
@@ -418,7 +468,7 @@ async function queues(keepDiag = false) {
     try { data = await response.json(); } catch {}
     if (mySeq !== healthSeq || controller.signal.aborted) return;
     if (!data) throw Error('offline');
-    const available = Array.isArray(data.queues) ? data.queues : [];
+    const availableList = Array.isArray(data.queues) ? data.queues : [];
     const printers = data.printers || {};
     printerOptions = {};
     Object.keys(printers).forEach(k => {
@@ -426,8 +476,11 @@ async function queues(keepDiag = false) {
     });
     const lines = renderPrinters(printers);
     if (data.service_error) lines.unshift('服务状态: ' + data.service_error);
-    if (!receipt && !keepDiag) setDiag(lines, !available.length && lines.length > 0);
-    choices.forEach(r => { r.disabled = !available.includes(r.value); });
+    if (!receipt && !keepDiag) setDiag(lines, !availableList.length && lines.length > 0);
+    available = new Set(availableList);
+    refreshing = false;
+    // 先刷新控件可用状态，selected() 才能解析出可用队列
+    update();
     const ready = choices.filter(r => !r.disabled);
     if (!ready.length) {
       syncOptions();
@@ -448,6 +501,9 @@ async function queues(keepDiag = false) {
   } catch (err) {
     if (mySeq !== healthSeq || controller.signal.aborted) return;
     printerOptions = {};
+    available = new Set();
+    refreshing = false;
+    update();
     syncOptions();
     renderPrinters({});
     if (!keepDiag) setDiag([], false);
@@ -456,7 +512,7 @@ async function queues(keepDiag = false) {
     reqTimeout.done();
     if (healthAbort === controller) healthAbort = null;
     if (mySeq === healthSeq) {
-      refresh.disabled = busy;
+      refreshing = false;
       update();
     }
   }
@@ -494,20 +550,28 @@ paperTypeSel.onchange = () => {
     rebuildQuality(opts, qualitySel.value);
   }
   updateOptNote();
+  rememberOptions(cur ? cur.value : '');
 };
 [paperSize, colorSel, qualitySel, fitCheck, ecoCheck, copiesSel].forEach(el => {
-  el.onchange = updateOptNote;
+  el.onchange = () => {
+    updateOptNote();
+    const cur = selected();
+    rememberOptions(cur ? cur.value : '');
+  };
 });
 refresh.onclick = () => queues(false);
 
 document.querySelector('form').onsubmit = async e => {
   e.preventDefault();
-  if (send.disabled || busy) return;
+  if (send.disabled || submitting) return;
   const model = selected().value, f = file.files[0];
   const qs = buildPrintQuery(model);
   const reqTimeout = withTimeout(65000);
-  busy = true;
-  [refresh, file, copiesSel, byId('devices'), paperSize, colorSel, qualitySel, paperTypeSel, fitCheck, ecoCheck].forEach(c => { c.disabled = true; });
+  // 发起新提交时立即递增 jobGen 并中止旧轮询，旧任务迟到响应不得覆盖新任务结果。
+  jobGen += 1;
+  const myGen = jobGen;
+  stopPoll();
+  submitting = true;
   announce('result','正在提交，请勿重复操作…');
   update();
   try {
@@ -517,13 +581,14 @@ document.querySelector('form').onsubmit = async e => {
       body: f,
       signal: reqTimeout.signal,
     });
+    if (myGen !== jobGen) return;
     if (r.status === 202) {
       const payload = await r.json().catch(() => ({}));
+      if (myGen !== jobGen) return;
       const job = payload && payload.job ? payload.job : '';
       const issued = payload && payload.receipt ? payload.receipt : '';
       const summary = payload && payload.summary ? payload.summary : '';
       setDiag([], false);
-      jobGen += 1;
       stopPoll();
       receipt = issued;
       cancel.hidden = !receipt;
@@ -557,12 +622,15 @@ document.querySelector('form').onsubmit = async e => {
       if (r.status === 503) queues(true);
     }
   } catch {
-    announce('result','连接中断或超时，任务结果未知。请先检查打印机再决定是否重试。','error');
+    if (myGen === jobGen) {
+      announce('result','连接中断或超时，任务结果未知。请先检查打印机再决定是否重试。','error');
+    }
   } finally {
     reqTimeout.done();
-    busy = false;
-    [file, byId('devices')].forEach(c => { c.disabled = false; });
-    refresh.disabled = !!healthAbort;
+    submitting = false;
+    if (myGen === jobGen && receipt && !pollTimer) {
+      pollTimer = setTimeout(pollJob, 1500);
+    }
     update();
   }
 };
