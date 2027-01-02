@@ -20,14 +20,24 @@ lock_dir() {
 	[ "$(ls -ld "$d" | cut -c1-10)" = "drwx------" ] || return 1
 	[ "$(ls -nd "$d" | awk '{print $3}')" = "$(id -u)" ] || return 1
 }
+binding_key() {
+	local key
+	slot "$1" && [ "$1" != - ] || return 1
+	key=$(uci -q get "p910nd.ty$1.identity") || return 1
+	case "$key" in *[!a-f0-9]*) return 1;; esac
+	[ "${#key}" = 64 ] || return 1
+	printf '%s\n' "$key"
+}
 detect_slot() {
-	local model="$1" n="$2" dev node pattern
+	local model="$1" n="$2" dev node pattern key vid pid serial='' actual
 	case "$model" in
 		epson) pattern='L121[08]([^0-9]|$)';;
 		brother) pattern='DCP[- ]?7040([^0-9]|$)';;
 		*) return 1;;
 	esac
 	slot "$n" && [ "$n" != - ] || return 1
+	key=$(binding_key "$n") || return 1
+	[ "$key" = "${3-$key}" ] || return 1
 	[ "$(uci -q get "p910nd.ty$n.enabled")" = 1 ] || return 1
 	[ "$(uci -q get "p910nd.ty$n.port")" = "$n" ] || return 1
 	[ "$(uci -q get "p910nd.ty$n.device")" = "/dev/ty-printer$n" ] || return 1
@@ -35,6 +45,11 @@ detect_slot() {
 	dev=$(readlink -f "/dev/ty-printer$n") || return 1
 	[ -c "$dev" ] || return 1
 	node=$(readlink -f "/sys/class/usbmisc/${dev##*/}/device") || return 1
+	vid=$(cat "${node%/*}/idVendor") || return 1
+	pid=$(cat "${node%/*}/idProduct") || return 1
+	if [ -r "${node%/*}/serial" ]; then serial=$(cat "${node%/*}/serial") || return 1; fi
+	actual=$(printf '%s:%s:%s' "$vid" "$pid" "${serial:-${node%/*}}" | sha256sum) || return 1
+	[ "${actual%% *}" = "$key" ] || return 1
 	grep -Eiq "$pattern" "${node%/*}/product" || return 1
 }
 detect() {
@@ -55,6 +70,49 @@ disk_check() {
 }
 notify_avahi() {
 	/etc/init.d/avahi-daemon reload || logger -t ty-mobile '局域网广播更新失败'
+}
+scanner_node() {
+	# 仅在已绑定 7040 的扫描接口和两个批量端点都存在时创建私有设备节点。
+	local dev node parent iface number minor bus path
+	detect_slot brother "$b" "$brother_key" || return 1
+	dev=$(readlink -f "/dev/ty-printer$b") || return 1
+	node=$(readlink -f "/sys/class/usbmisc/${dev##*/}/device") || return 1
+	parent=${node%/*}
+	[ "$(cat "$parent/idVendor")" = 04f9 ] && [ "$(cat "$parent/idProduct")" = 01e9 ] || return 1
+	iface="$parent/${parent##*/}:1.1"
+	[ -d "$iface/ep_83" ] && [ -d "$iface/ep_04" ] || return 1
+	bus=$(cat "$parent/busnum") && number=$(cat "$parent/devnum") || return 1
+	case "$bus:$number" in *[!0-9:]*) return 1;; esac
+	[ "$bus" -ge 1 ] && [ "$bus" -le 999 ] && [ "$number" -ge 1 ] && [ "$number" -le 127 ] || return 1
+	minor=$(( (bus - 1) * 128 + number - 1 ))
+	[ "$(cat "$parent/dev")" = "189:$minor" ] || return 1
+	path=$(printf '%03d/%03d' "$bus" "$number")
+	printf '%s %s\n' "$path" "$minor"
+}
+sync_scanner() {
+	local info='' path='' minor dir="$root/dev/bus/usb" old
+	if [ "$b" != - ] && [ -n "$brother_key" ] && same_volume && info=$(scanner_node); then
+		path=${info% *}
+		minor=${info##* }
+	fi
+	for old in "$dir"/*/*; do
+		[ -c "$old" ] && [ "$old" != "$dir/$path" ] || continue
+		rm "$old" || return 1
+		rmdir "${old%/*}" 2>/dev/null || [ -n "$path" ] || return 1
+	done
+	if [ -z "$path" ]; then
+		rm -f "$root/dev/scanner-ready"
+		return $?
+	fi
+	if [ ! -c "$dir/$path" ]; then
+		mkdir -p "$dir/${path%/*}" || return 1
+		chmod 0755 "$root/dev/bus" "$dir" "$dir/${path%/*}" || return 1
+		mknod "$dir/$path" c 189 "$minor" || return 1
+		chown 7:7 "$dir/$path" && chmod 0600 "$dir/$path" || return 1
+	fi
+	printf '%s\n' "$path" > "$root/dev/scanner-ready.new" &&
+		chmod 0644 "$root/dev/scanner-ready.new" &&
+		mv -f "$root/dev/scanner-ready.new" "$root/dev/scanner-ready"
 }
 split_probe() {
 	# curl -w '\n%{http_code}' 的输出：最后一行是状态码，其前为纯 JSON 响应体。
@@ -89,7 +147,16 @@ sync_avahi() {
 	if [ "$code" = 200 ]; then
 		ready=$(parse_ready_queues "$body")
 	fi
-	for q in epson brother; do
+	case " $enabled " in
+		*" brother "*)
+			if [ "$code" = 200 ] || [ "$code" = 503 ]; then
+				if [ "$(printf '%s\n' "$body" | jsonfilter -e '@.scanner_online' 2>/dev/null)" = true ]; then
+					enabled="$enabled scanner"
+					ready="$ready scanner"
+				fi
+			fi;;
+	esac
+	for q in epson brother scanner; do
 		want=0
 		case " $enabled " in
 			*" $q "*)
@@ -165,17 +232,28 @@ reclaim() {
 		finish_spool "$dir" || logger -t ty-mobile '保留未清空的历史作业目录'
 	done
 }
+stop_watchdog() {
+	# 只对仍由本脚本等待的子进程设置退出上限。
+	sleep "$2"
+	if kill -0 "$1" 2>/dev/null; then
+		logger -t ty-mobile '子进程未能按期退出，强制结束'
+		kill -KILL "$1" 2>/dev/null || logger -t ty-mobile '子进程已结束'
+	fi
+}
 cleanup() {
 	trap - EXIT TERM INT
 	set +e
-	local removed=0
+	local removed=0 watchdog
 	# 先停止并等待端口监控退出，再撤销广播，避免监控进程在清理途中重新创建广播链接。
 	if [ -n "${port_mon:-}" ] && kill -0 "$port_mon" 2>/dev/null; then
 		kill -TERM "$port_mon" 2>/dev/null || true
+		stop_watchdog "$port_mon" 6 8>&- &
+		watchdog=$!
 		wait "$port_mon" 2>/dev/null || true
+		kill "$watchdog" 2>/dev/null || logger -t ty-mobile '监控退出超时'
 	fi
 	port_mon=''
-	for q in epson brother; do
+	for q in epson brother scanner; do
 		if [ -L "/var/run/ty-$q.service" ]; then
 			rm "/var/run/ty-$q.service" && removed=1 || logger -t ty-mobile '撤销发现记录失败'
 		fi
@@ -185,7 +263,10 @@ cleanup() {
 	fi
 	if [ -n "$child" ] && kill -0 "$child" 2>/dev/null; then
 		kill -TERM "$child" || logger -t ty-mobile '进程已退出'
+		stop_watchdog "$child" 9 8>&- &
+		watchdog=$!
 		wait "$child" || logger -t ty-mobile '服务异常终止'
+		kill "$watchdog" 2>/dev/null || logger -t ty-mobile '打印进程退出超时'
 	fi
 	if mountpoint -q "$root/tmp"; then
 		/usr/bin/umount -l "$root/tmp" || logger -t ty-mobile '卸载失败 tmp'
@@ -193,24 +274,28 @@ cleanup() {
 	if [ -n "$spool" ] && same_volume && managed "$spool"; then
 		clear_jobs || logger -t ty-mobile '临时作业待下次挂载回收'
 	fi
-	for p in jobs dev/zero dev/urandom dev/random dev/null dev .; do
+	for p in scans jobs dev/zero dev/urandom dev/random dev/null dev .; do
 		if mountpoint -q "$root/$p"; then
 			/usr/bin/umount -l "$root/$p" || logger -t ty-mobile "卸载失败 $p"
 		fi
 	done
 	if [ -n "$loopdev" ]; then
 		losetup -d "$loopdev" || logger -t ty-mobile '释放只读回环设备失败'
+		if losetup "$loopdev" >/dev/null 2>&1; then
+			logger -t ty-mobile "回环设备 $loopdev 仍被占用，暂停自动重启"
+			exit 1
+		fi
 	fi
 	if [ -n "$spool" ] && same_volume; then
 		finish_spool "$spool" || logger -t ty-mobile '保留未清空的作业目录'
 	fi
-	rmdir "$root" || logger -t ty-mobile '挂载点仍占用'
+	rmdir "$root" || { logger -t ty-mobile '挂载点仍占用，暂停自动重启'; exit 1; }
 }
 write_ports() {
 	local out="$1" e="${2:--}" b="${3:--}" tmp e_ok=1 b_ok=1
 	[ -r /proc/net/tcp ] || return 0
-	if [ "$e" != - ] && detect_slot epson "$e" 2>/dev/null; then e_ok=1; else e_ok=0; fi
-	if [ "$b" != - ] && detect_slot brother "$b" 2>/dev/null; then b_ok=1; else b_ok=0; fi
+	if [ "$e" != - ] && detect_slot epson "$e" "$epson_key" 2>/dev/null; then e_ok=1; else e_ok=0; fi
+	if [ "$b" != - ] && detect_slot brother "$b" "$brother_key" 2>/dev/null; then b_ok=1; else b_ok=0; fi
 	tmp=$(mktemp "${out}.XXXXXX") || return 0
 	awk -v e_slot="$e" -v e_ok="$e_ok" -v b_slot="$b" -v b_ok="$b_ok" '
 		NR>1 && $4=="0A" {
@@ -237,6 +322,9 @@ write_ports() {
 run() {
 	local role="$1" addr="$2" e="$3" b="$4" i dev digest code probe enabled_q='' probe_body='' probe_code=''
 	settings "$role" "$e" "$b"
+	# 任务目录和设备身份同寿命。即使同型号换绑，也不向新设备恢复旧队列。
+	epson_key=$(binding_key "$e") || epson_key=''
+	brother_key=$(binding_key "$b") || brother_key=''
 	printf '%s\n' "$addr" | awk -F. 'NF!=4 {exit 1} {for(i=1;i<=4;i++) if ($i !~ /^[0-9]+$/ || $i>255) exit 1}' || usage
 	umask 077
 	lock_dir || { echo '无法创建 root 专属锁目录' >&2; return 1; }
@@ -260,6 +348,7 @@ run() {
 	[ "${digest%% *}" = "$(cat /etc/ty-mobile.sha256)" ] || { echo '打印包与固件校验值不匹配' >&2; return 1; }
 	mount -t squashfs -o ro,nodev,nosuid "$loopdev" "$root"
 	mount -t tmpfs -o size=1m,nosuid,noexec tmpfs "$root/dev"
+	chmod 0755 "$root/dev"
 	for dev in null random urandom zero; do
 		touch "$root/dev/$dev"
 		/usr/bin/mount -o bind "/dev/$dev" "$root/dev/$dev"
@@ -275,6 +364,16 @@ run() {
 	write_ports "$spool/jobs/ports.json" "$e" "$b"
 	/usr/bin/mount -o bind "$spool/jobs" "$root/jobs"
 	/usr/bin/mount -o bind "$spool/jobs/tmp" "$root/tmp"
+	if [ "$b" != - ]; then
+		sync_scanner || logger -t ty-mobile '扫描接口准备失败，打印服务继续运行'
+		if [ ! -e "$disk/Scans" ] && [ ! -L "$disk/Scans" ]; then
+			mkdir -m 0700 "$disk/Scans" && chown 7:7 "$disk/Scans" || logger -t ty-mobile '无法创建专用扫描目录'
+		fi
+		if [ -d "$disk/Scans" ] && [ ! -L "$disk/Scans" ] && same_volume &&
+		   [ "$(ls -nd "$disk/Scans" | awk '{print $1 ":" $3}')" = 'drwx------:7' ]; then
+			/usr/bin/mount -o bind "$disk/Scans" "$root/scans" || logger -t ty-mobile '扫描存盘不可用'
+		fi
+	fi
 	set --
 	if [ "$e" != - ]; then set -- "$@" "epson=$e"; enabled_q="$enabled_q epson"; fi
 	if [ "$b" != - ]; then set -- "$@" "brother=$b"; enabled_q="$enabled_q brother"; fi
@@ -283,7 +382,7 @@ run() {
 	child=$!
 	i=0
 	while :; do
-		probe=$(curl --noproxy '*' -sS --max-time 2 -w '\n%{http_code}' "http://$addr:8632/api/health" 2>/dev/null) || probe=''
+		probe=$(curl --noproxy '*' -sS --max-time 4 -w '\n%{http_code}' "http://$addr:8632/api/health" 2>/dev/null) || probe=''
 		split_probe "$probe"
 		code=$probe_code
 		case "$code" in
@@ -293,7 +392,7 @@ run() {
 				esac
 				;;
 		esac
-		kill -0 "$child" && [ "$i" -lt 18 ] || { echo '手机打印服务未就绪' >&2; return 1; }
+		kill -0 "$child" && [ "$i" -lt 18 ] || { echo '手机打印服务未就绪' >&2; return 75; }
 		i=$((i + 1))
 		sleep 1
 	done
@@ -302,10 +401,11 @@ run() {
 		set +e
 		trap 'exit 0' TERM INT
 		while kill -0 "$child" 2>/dev/null; do
+			sync_scanner || logger -t ty-mobile '扫描接口更新失败'
 			if same_volume 2>/dev/null; then
 				write_ports "$spool/jobs/ports.json" "$e" "$b" || true
 			fi
-			mp=$(curl --noproxy '*' -sS --max-time 2 -w '\n%{http_code}' "http://$addr:8632/api/health" 2>/dev/null) || mp=''
+			mp=$(curl --noproxy '*' -sS --max-time 4 -w '\n%{http_code}' "http://$addr:8632/api/health" 2>/dev/null) || mp=''
 			split_probe "$mp"
 			sync_avahi "$probe_body" "$probe_code" "$enabled_q" || true
 			sleep 2
@@ -317,10 +417,32 @@ run() {
 	else
 		logger -t ty-mobile '手机打印诊断服务已启动（部分或全部队列当前异常）'
 	fi
-	wait "$child"
+	wait "$child" || logger -t ty-mobile '手机打印进程异常退出'
 	child=''
+	return 75
+}
+supervise() {
+	# 仅重试运行时故障。磁盘、摘要及挂载校验失败直接退出。
+	local worker='' rc delay
+	trap 'trap - TERM INT; if [ -n "$worker" ]; then kill -TERM "$worker" 2>/dev/null || logger -t ty-mobile "子进程已退出"; wait "$worker" || logger -t ty-mobile "子进程已停止"; fi; exit 0' TERM INT
+	for delay in 0 2 5 15; do
+		if [ "$delay" -gt 0 ]; then
+			logger -t ty-mobile "打印服务异常，${delay} 秒后重新校验并恢复"
+			sleep "$delay" &
+			worker=$!
+			wait "$worker" || return 1
+		fi
+		/usr/sbin/ty-mobile run "$@" &
+		worker=$!
+		if wait "$worker"; then return 0; else rc=$?; fi
+		worker=''
+		[ "$rc" -eq 75 ] || return "$rc"
+	done
+	logger -t ty-mobile '打印服务恢复次数已耗尽，请检查日志'
+	return 75
 }
 case "${1:-}" in
+	supervise) [ "$#" -eq 5 ] || usage; supervise "$2" "$3" "$4" "$5";;
 	detect) [ "$#" -eq 2 ] || usage; detect "$2";;
 	run) [ "$#" -eq 5 ] || usage; run "$2" "$3" "$4" "$5";;
 	enable)

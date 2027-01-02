@@ -29,6 +29,25 @@
 		uci set "$t.speed_limit_up=256"
 		uci commit transmission
 	fi
+	# RC6 的 APK 把旧出厂策略也列入备份。仅替换逐字节匹配的原厂文件。
+	migrate_cups_policy() {
+		local live="$1" factory="$2" digest tmp
+		[ -f "$live" ] && [ ! -L "$live" ] || return 0
+		[ -f "$factory" ] || { logger -t ty-print '缺少只读出厂策略，保留原配置'; return 1; }
+		digest=$(sha256sum "$live") || return 1
+		if [ "${digest%% *}" != b24e5368e9736d9365e4a7e6fe955a70d16b8070d8f58173abb30c9d45472e2b ]; then
+			cmp -s "$live" "$factory" || logger -t ty-print '保留自定义 cupsd.conf，请核对打印队列管理策略'
+			return 0
+		fi
+		tmp=$(mktemp "$live.XXXXXX") || return 1
+		if ! cp -p "$factory" "$tmp" || ! mv -f "$tmp" "$live"; then
+			rm -f "$tmp"
+			logger -t ty-print '旧打印策略迁移失败，保留原配置'
+			return 1
+		fi
+		logger -t ty-print '已迁移 RC6 出厂打印策略'
+	}
+	migrate_cups_policy /etc/cups/cupsd.conf /rom/etc/cups/cupsd.conf
 	# 升级仅迁移与旧版出厂文件逐字节相同的队列，不覆盖管理员修改。
 	if [ -f /etc/cups/printers.conf ] && [ ! -L /etc/cups/printers.conf ]; then
 		sum=$(sha256sum /etc/cups/printers.conf)

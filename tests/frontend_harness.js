@@ -429,6 +429,36 @@ async function scenarioNewSubmitFailureNotOverwrittenByOldCompletion() {
   await settle();
   assert(app.get('result').textContent.includes('外置盘可用空间不足'), '旧任务迟到响应不得覆盖新任务报错');
   assert(!app.get('result').textContent.includes('任务已发送完成'), '不得显示旧任务完成提示');
+  assert(app.runDelayed(1500));
+  const resumed = pendingRequest(app, r => r.url === '/api/job');
+  respond(resumed, 200, { done: true, state: 'completed', message: '队列已发送', job: 'brother-1' });
+  await settle();
+  assert(app.get('result').textContent.includes('外置盘可用空间不足'));
+  assert(app.get('previous-job').textContent.includes('brother-1'));
+  assert(app.get('previous-job').textContent.includes('队列已发送'));
+}
+
+async function scenarioExplicitSwitchWithFile() {
+  const app = createApp();
+  await loadReady(app);
+  app.get('copies').value = '3';
+  app.get('copies').onchange();
+  await chooseFile(app);
+  const reload = app.get('reload').onclick();
+  const health = healthBody(['epson']);
+  health.printers.epson.options = { ...BROTHER_OPTIONS, economode: null };
+  respond(pendingRequest(app, r => r.url === '/api/health'), 200, health);
+  await reload;
+  assert(app.radios.every(r => !r.checked));
+  assert(app.get('print').disabled);
+  app.radios[1].checked = true;
+  app.radios[1].onchange();
+  assert.strictEqual(app.get('copies').value, '1');
+  const next = await submit(app, r => r.url.startsWith('/api/print/epson/1'));
+  respond(next.request, 202, { job: 'epson-2', receipt: 'tokB' });
+  await next.promise;
+  assert(!app.get('quality').disabled);
+  assert(!app.get('warn').hidden);
 }
 
 async function scenarioLocalStoragePrefs() {
@@ -472,6 +502,7 @@ async function main() {
     scenarioCancelFailureResumesPolling,
     scenarioRefreshOverlapDoesNotLeaveButtonsDisabled,
     scenarioNewSubmitFailureNotOverwrittenByOldCompletion,
+    scenarioExplicitSwitchWithFile,
     scenarioLocalStoragePrefs,
   ];
   for (const scenario of scenarios) {

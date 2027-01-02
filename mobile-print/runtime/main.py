@@ -1,5 +1,6 @@
 """只在可信局域网内受理打印。由固件在只读 ARM64 文件系统内启动。"""
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import nullcontext
 import http.client
 import io
@@ -345,8 +346,7 @@ def document_type(declared, header):
 def clean_detail(text, limit=160):
     """清理换行、制表符与不可打印控制字符并压缩空白。
 
-    本版本按用户策略不做任何日志脱敏：完整保留文档名、用户名、路径、主机名等
-    原始可读诊断信息，仅移除会破坏单行展示的控制字符。
+    诊断内容不脱敏。为限制日志及响应大小，按调用方设置截断过长的单行。
     """
     if not text:
         return ''
@@ -535,6 +535,18 @@ def port_listening(port, tcp_path='/proc/net/tcp', ports_path='/jobs/ports.json'
 
 
 GATE_INTERVAL = 1.0
+# 独立工作线程和超时预算，慢队列不能占满其他型号的探测名额。
+HEALTH_BUDGET = 1.7
+HEALTH_WORKERS = {name: ThreadPoolExecutor(2, thread_name_prefix=name) for name in MODELS}
+
+
+def printer_attributes(queue):
+    status, attrs = ipp_call(0x000b, queue, requested=(
+        'printer-state', 'printer-state-reasons', 'printer-state-message',
+        'printer-is-accepting-jobs'), timeout=1.2)
+    if not 0 <= status <= 0xff:
+        raise OSError(f'IPP 0x{status:04x}')
+    return attrs
 
 
 def queue_gate_ready(slot, tcp_path='/proc/net/tcp', ports_path='/jobs/ports.json'):
@@ -566,6 +578,7 @@ class QueueGate:
         self.sink = sink
         # True=已开放接单，False=已停用拒收，None=上次切换不完整（未知，下次无论目标是否反转都重发命令）
         self.open = {key: False for key in self.queues}
+        self.manual = {}
         self.lock = threading.Lock()
 
     def _log(self, message):
@@ -577,7 +590,11 @@ class QueueGate:
             pass
 
     def _switch(self, queue, enable):
-        for cmd in queue_gate_commands(queue, enable):
+        commands = queue_gate_commands(queue, enable)
+        if enable and queue in self.manual:
+            # 断线前已经被管理员暂停或拒收的队列，恢复时保留各自状态。
+            commands = [cmd for cmd, allowed in zip(commands, self.manual[queue]) if allowed]
+        for cmd in commands:
             try:
                 self.runner(cmd, timeout=5, capture_output=True, stdin=subprocess.DEVNULL, check=True)
             except (OSError, subprocess.SubprocessError) as err:
@@ -589,17 +606,37 @@ class QueueGate:
                 return False
         return True
 
-    def apply_once(self):
+    def reconcile(self, queue, want, current):
+        try:
+            attrs = printer_attributes(queue)
+            running = attrs['printer-state'][0] in (3, 4)
+            accepting = attrs['printer-is-accepting-jobs'][0] is True
+        except (OSError, ValueError, http.client.HTTPException, KeyError, IndexError) as err:
+            self._log(f'队列 {queue} 无法核对 CUPS 状态：{err}')
+            return current
+        if current is True:
+            if running and accepting:
+                self.manual.pop(queue, None)
+            elif self.manual.get(queue) != (running, accepting):
+                self.manual[queue] = (running, accepting)
+                self._log(f'队列 {queue} 已暂停或拒收，保留现有设置')
+        if not want and (running or accepting):
+            return None
+        return current
+
+    def apply_once(self, *, reconcile=False):
         with self.lock:
             for queue, slot in self.queues.items():
                 want = queue_gate_ready(slot, tcp_path=self.tcp_path, ports_path=self.ports_path)
                 current = self.open[queue]
+                if reconcile and current is not None:
+                    current = self.reconcile(queue, want, current)
                 if current is not None and current == want:
                     continue
                 if self._switch(queue, want):
                     self.open[queue] = want
                     self._log(f'队列 {queue}（槽位 {slot}）已{"开放" if want else "停用"}接单')
-                elif current is not None:
+                elif self.open[queue] is not None:
                     # 两条命令可能只成功一条或超时：标记未知，下一周期按实际目标重新同步
                     self.open[queue] = None
                     self._log(f'队列 {queue}（槽位 {slot}）门控切换不完整，状态未知，将在下次重试')
@@ -607,7 +644,7 @@ class QueueGate:
     def run(self, stop_event):
         while not stop_event.wait(self.interval):
             try:
-                self.apply_once()
+                self.apply_once(reconcile=True)
             except Exception as err:  # 门控线程不得因单次异常退出
                 self._log(f'队列门控检查异常：{type(err).__name__} {clean_detail(str(err), 120)}')
 
@@ -644,7 +681,7 @@ class CupsLogWatch:
             return
         job_match = re.search(r'\[Job\s+(\d+)\]', stripped)
         job_id = int(job_match.group(1)) if (job_match and len(job_match.group(1)) <= 12) else None
-        q_match = re.search(r'\b(brother|epson)(?:-\d+)?\b', stripped, re.I)
+        q_match = re.search(r'(?:\b(?:printer|queue|on)\s+["\x27]?|/printers/)(brother|epson)(?=$|[\s"\x27/:])', stripped, re.I)
         queue = q_match.group(1).lower() if q_match else None
         detail = clean_detail(re.sub(r'^[EWI]\s+\[[^\]]+\]\s*(?:\[Job\s+\d+\]\s*)?', '', stripped))
         entry = {
@@ -655,8 +692,8 @@ class CupsLogWatch:
             'job_id': job_id,
         }
         with self.lock:
-            if queue is None and job_id is not None:
-                queue = self.job_to_queue.get(job_id)
+            if job_id is not None:
+                queue = self.job_to_queue.get(job_id, queue)
                 entry['queue'] = queue
             self.entries.append(entry)
             if job_id is not None:
@@ -844,21 +881,15 @@ def collect_health(queues, logwatch=None, tcp_path='/proc/net/tcp', ports_path='
     ready = []
     printers = {}
     errors = []
+    queries = {key: HEALTH_WORKERS[key].submit(printer_attributes, key) for key in queues}
+    done, pending = wait(queries.values(), timeout=HEALTH_BUDGET)
+    for future in pending:
+        future.cancel()
     for key, slot in queues.items():
         try:
-            st, attrs = ipp_call(
-                0x000b,
-                key,
-                requested=(
-                    'printer-state',
-                    'printer-state-reasons',
-                    'printer-state-message',
-                    'printer-is-accepting-jobs',
-                ),
-                timeout=2.0,
-            )
-            if not (0x0000 <= st <= 0x00ff):
-                raise OSError(f'IPP 0x{st:04x}')
+            if queries[key] not in done:
+                raise TimeoutError('队列探测超过总时限')
+            attrs = queries[key].result()
             ok, detail = _build_printer_health(key, slot, attrs, logwatch=logwatch, tcp_path=tcp_path, ports_path=ports_path)
             printers[key] = detail
             if ok:
@@ -1120,21 +1151,20 @@ BODY_DEADLINE = 30.0
 READ_SLICE = 15.0
 
 
-class DeadlineReader:
+class DeadlineReader(io.RawIOBase):
     """为缓冲读取提供绝对截止时间：每次底层 recv 前按剩余时间重算 socket 超时。"""
 
     def __init__(self, sock, deadline):
+        super().__init__()
         self.sock = sock
         self.deadline = deadline
-        self.closed = False
 
     def readable(self):
         return True
 
-    def close(self):
-        self.closed = True
-
     def readinto(self, buffer):
+        if self.closed:
+            raise ValueError('读取流已关闭')
         left = self.deadline - time.monotonic()
         if left <= 0:
             raise socket.timeout('读取超过绝对截止时间')
@@ -1149,12 +1179,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def setup(self):
         # 请求行与请求头共享独立的绝对截止时间，慢连接不会无限占用请求线程。
-        self.connection = self.request
-        if self.timeout is not None:
-            self.connection.settimeout(self.timeout)
+        # 保留标准库使用 sendall 的写入器，避免慢客户端只收到部分响应。
+        super().setup()
+        self.rfile.close()
         self._deadline_reader = DeadlineReader(self.connection, time.monotonic() + HEADER_DEADLINE)
         self.rfile = io.BufferedReader(self._deadline_reader, 65536)
-        self.wfile = self.connection.makefile('wb', 0)
 
     def _read_exact(self, count, deadline):
         """按绝对截止时间读取指定字节数：每次 read1 只触发一次底层读取，超时绝不漂移。"""
@@ -1172,14 +1201,17 @@ class Handler(BaseHTTPRequestHandler):
     def _receipts_guard(self):
         return getattr(self.server, 'receipts_lock', None) or nullcontext()
 
-    def reply(self, code, payload, mime='application/json'):
+    def reply(self, code, payload, mime='application/json', headers=None):
         body = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        self.connection.settimeout(READ_SLICE)
         self.send_response(code)
         for name, value in [('Content-Type', mime), ('Content-Length', str(len(body))),
                             ('Cache-Control', 'no-store'), ('X-Content-Type-Options', 'nosniff'),
                             ('Content-Security-Policy', "default-src 'self'; img-src 'self' data:; "
                              "base-uri 'none'; frame-ancestors 'none'; form-action 'none'")]:
             self.send_header(name, value)
+        for name, value in (headers.items() if isinstance(headers, dict) else headers or ()):
+            self.send_header(name, str(value))
         self.end_headers()
         self.wfile.write(body)
 
@@ -1212,6 +1244,8 @@ class Handler(BaseHTTPRequestHandler):
         return self.reply(code, payload)
 
     def do_GET(self):
+        if self.path.startswith('/eSCL/'):
+            return self.scanner_request()
         if not self.allowed():
             return self.reply(403, {})
         route = urlsplit(self.path).path
@@ -1222,10 +1256,15 @@ class Handler(BaseHTTPRequestHandler):
                 'queues': ready,
                 'printers': printers,
                 'service_error': service_error,
+                'scanner_online': bool(getattr(self.server, 'scanner', None) and self.server.scanner.online()),
             })
+        if route.startswith('/api/scan'):
+            return self.scanner_request()
         if route == '/api/job':
             return self.job_status()
         mime = {'/': 'text/html; charset=utf-8', '/page.js': 'text/javascript; charset=utf-8',
+                '/scan.html': 'text/html; charset=utf-8', '/scan.js': 'text/javascript; charset=utf-8',
+                '/scan.css': 'text/css',
                 '/style.css': 'text/css', '/tokens.css': 'text/css'}.get(route)
         if not mime:
             return self.reply(404, {})
@@ -1309,11 +1348,26 @@ class Handler(BaseHTTPRequestHandler):
         release(True)
         return self.reply(200, {'job': job})
 
+    def scanner_request(self):
+        scanner = getattr(self.server, 'scanner', None)
+        if scanner is None:
+            return self.reply(503, {'error': '扫描服务尚未启动'})
+        return scanner.handle(self)
+
+    def do_DELETE(self):
+        if self.path.startswith('/eSCL/'):
+            return self.scanner_request()
+        return self.reply(404, {})
+
     def do_POST(self):
+        if self.path.startswith('/eSCL/'):
+            return self.scanner_request()
         if not self.allowed() or self.headers.get('X-Print-Request') != 'local':
             return self.reply(403, {})
         parsed_url = urlsplit(self.path)
         route = parsed_url.path
+        if route.startswith('/api/scan'):
+            return self.scanner_request()
         if route == '/api/cancel':
             return self.cancel()
         match = re.fullmatch(r'/api/print/(brother|epson)/([1-3])', route)
@@ -1423,6 +1477,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    # -I 模式下只从固件只读目录加载配套扫描模块。
+    sys.path.insert(0, str(ROOT))
+    from scanner import Scanner
     address = str(ipaddress.IPv4Address(sys.argv[1]))
     queues = dict(arg.split('=', 1) for arg in sys.argv[2:])
     if not queues or len(set(queues.values())) != len(queues):
@@ -1450,20 +1507,24 @@ def main():
     watcher = threading.Thread(target=logwatch.pump, args=(cups.stderr,), daemon=True)
     watcher.start()
     gate = QueueGate(queues)
+    scanner = Scanner(JOBS, address, 'brother' in queues)
     gate_stop = threading.Event()
     threading.Thread(target=gate.run, args=(gate_stop,), daemon=True).start()
     try:
         with BoundedThreadingHTTPServer((address, 8632), Handler, max_requests=6, max_uploads=2, max_local=2) as web:
             web.receipts = {}
             web.queues = queues
+            web.scanner = scanner
             web.logwatch = logwatch
             web.hosts = {address + ':8632'}
             web.timeout = 1
             while cups.poll() is None:
                 web.handle_request()
+                scanner.maintain()
         raise RuntimeError('CUPS 意外退出')
     finally:
         gate_stop.set()
+        scanner.close()
         if cups.poll() is None:
             os.killpg(cups.pid, signal.SIGTERM)
             try:

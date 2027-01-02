@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>扫描与复印 · TYFZA1</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='1' y='5' width='22' height='16' rx='4' fill='%23184ec6'/%3E%3Cpath d='M7 2h10v7H7zm0 11h10v10H7z' fill='white'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/scan.css">
+<script defer src="/scan.js"></script>
+</head>
+<body>
+<header><div><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9V3h12v6M6 17H3V9h18v8h-3M6 14h12v7H6zM17 11h1"/></svg>TYFZA1 <span>局域网打印</span></div></header>
+<main>
+<nav class="switch" aria-label="功能"><a href="/">打印</a><a href="/scan.html" aria-current="page">扫描与复印</a></nav>
+<div class="intro"><h1>扫描原稿</h1><button type="button" id="reload">刷新设备</button></div>
+<p id="device" role="status">正在检查兄弟 DCP-7040…</p>
+<div class="workspace">
+<form id="scan">
+<fieldset id="options"><legend>扫描设置</legend>
+<div class="opt-grid">
+<div class="opt-field"><label for="source">原稿位置</label><select id="source"><option value="Platen">玻璃平板</option><option value="Feeder">自动进稿器 · 单面</option></select></div>
+<div class="opt-field"><label for="paper">原稿尺寸</label><select id="paper"><option>A4</option><option>A5</option><option>Letter</option><option>Legal</option></select></div>
+<div class="opt-field"><label for="color">颜色</label><select id="color"><option value="Grayscale8">灰度</option><option value="RGB24">彩色</option><option value="BlackAndWhite1">黑白</option></select></div>
+<div class="opt-field"><label for="dpi">分辨率</label><select id="dpi"><option value="100">100 dpi</option><option value="150">150 dpi</option><option value="200">200 dpi</option><option selected value="300">300 dpi</option><option value="400">400 dpi</option><option value="600">600 dpi</option></select></div>
+<div class="opt-field"><label for="format">输出格式</label><select id="format"><option value="pdf">PDF 文档</option><option value="jpg">JPEG 图片</option><option value="png">PNG 图片</option></select></div>
+<div class="opt-field"><label for="pages">最多扫描张数</label><input type="number" min="1" max="35" value="1" id="pages" inputmode="numeric"></div>
+<div class="opt-field"><label for="copies">复印份数</label><input type="number" min="1" max="99" value="1" id="copies" inputmode="numeric"></div>
+</div>
+<p id="feed-note" class="opt-note"></p>
+<label class="opt-check"><input type="checkbox" id="ocr">识别简体中文和英文，生成可搜索 PDF 与文本</label>
+<details id="more-opts"><summary>亮度与对比度</summary>
+<label for="brightness">亮度 <output id="bright-value">0</output></label><input id="brightness" type="range" min="-50" max="50" value="0">
+<label for="contrast">对比度 <output id="contrast-value">0</output></label><input id="contrast" type="range" min="-50" max="50" value="0">
+</details>
+</fieldset>
+<div class="actions"><button type="submit" id="print" disabled>开始扫描</button><button type="button" id="scan-copy" disabled>扫描并复印</button></div>
+<button id="cancel" type="button" hidden>取消扫描</button>
+<p id="result" role="status" aria-live="polite"></p>
+</form>
+<div class="results">
+<section id="output" hidden aria-label="扫描结果">
+<div class="intro"><h2>预览</h2><span id="counter"></span></div>
+<img id="preview" alt="扫描页预览">
+<div id="thumbs" class="thumbs" aria-label="页面缩略图"></div>
+<div class="row"><button type="button" id="prev">上一页</button><button type="button" id="next">下一页</button></div>
+<div class="row"><a id="pdf" download>下载 PDF</a><a id="picture" download>下载本页</a><a id="zip" download>下载图片包 ZIP</a><a id="txt" download hidden>下载文本</a></div>
+<div class="row"><button id="copy" type="button">复印 1 份</button><button id="save" type="button">保存 PDF 到外置盘</button></div>
+<p class="opt-note">临时文件闲置 15 分钟后清除，重启服务也会清除。复印使用兄弟黑白队列，份数可在扫描设置中修改。</p>
+</section>
+<p id="feedback" role="status"></p>
+<button id="discard" type="button" hidden>删除临时结果</button>
+</div>
+</div>
+<footer>仅限可信局域网。首次使用请用一张测试页核对进稿和图像。</footer>
+</main></body></html>

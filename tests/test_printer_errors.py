@@ -332,6 +332,8 @@ class PrinterErrorReportingTest(unittest.TestCase):
                     buf.read1(64)
         self.assertEqual(sock.timeouts, [10.0, 6.0, 2.0])
         self.assertEqual(clock['now'], 12.0)
+        buf.close()
+        self.assertTrue(reader.closed)
 
         # P3-01: RFC 8010 有符号 32 位 IPP 整数：-1 不得显示为 4294967295
         signed = build_ipp_response(0x0000, [

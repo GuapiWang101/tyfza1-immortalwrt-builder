@@ -101,6 +101,39 @@ ensure_cups() {
 queue_present() {
 	grep -Eiq "^<(Default)?Printer[[:space:]]+USB$1>" "$queues"
 }
+queue_empty() {
+	local host="$1" name="$2" jobs
+	jobs=$(LC_ALL=C timeout 3 lpstat -h "$host" -W not-completed -o "$name") || {
+		echo "无法核实 $name 未完成任务，保留原绑定" >&2
+		return 1
+	}
+	[ -z "$jobs" ] || { echo "$name 仍有未完成任务，请先完成或取消" >&2; return 1; }
+}
+freeze_queue() {
+	local host="$1" name="$2"
+	queue_empty "$host" "$name" || return 1
+	timeout 3 /usr/sbin/cupsreject -h "$host" "$name" || {
+		echo "无法暂停 $name 接单，保留原绑定" >&2; return 1
+	}
+	# 拒收后再查，覆盖第一次读取与拒收之间刚提交的任务。失败时保持拒收。
+	queue_empty "$host" "$name"
+}
+guard_unbind() {
+	local n="$1" model slot
+	if [ -f "/etc/avahi/services/ty-ipp$n.service" ]; then
+		ensure_cups && freeze_queue "$sock" "USB$n" || return 1
+	elif queue_present "$n"; then
+		echo "USB$n 是非托管队列，请先核对并解除关联" >&2
+		return 1
+	fi
+	if [ "$(uci -q get ty_mobile.main.enabled)" = 1 ] && /etc/init.d/ty-mobile running; then
+		for model in epson brother; do
+			slot=$(uci -q get "ty_mobile.main.$model") || return 1
+			[ "$slot" = "$n" ] || continue
+			freeze_queue 127.0.0.1:8631 "$model" || return 1
+		done
+	fi
+}
 stop_if_empty() {
 	[ -r "$queues" ] || return 0
 	# cupsd 会延迟写回 printers.conf，向运行中的调度器核对是否还有其他队列。
@@ -207,6 +240,9 @@ bind_printer() {
 		echo '槽位已有非托管或未清理的 CUPS 队列，拒绝覆盖' >&2
 		return 1
 	fi
+	if [ -f "/etc/avahi/services/ty-ipp$i.service" ]; then
+		ensure_cups && freeze_queue "$sock" "USB$i" || return 1
+	fi
 	# IPP 失败不能留下新建的直通绑定。
 	if [ "$mode" = raw ]; then drop_ipp "$i"; else ipp "$i" "$mode" "$4"; fi
 	uci set "p910nd.ty$i=p910nd"
@@ -225,7 +261,6 @@ usage() {
 	exit 2
 }
 main() {
-	local result=0
 	lock_dir || { echo '无法创建 root 专属锁目录' >&2; exit 1; }
 	exec 9>/var/lock/ty-usb/ty-print.lock
 	flock -x 9
@@ -246,11 +281,11 @@ main() {
 			bind_printer "$2" "$3" "$4" "${5:-}";;
 		unbind)
 			[ "$#" -eq 2 ] && slot_ok "$2" || usage
-			drop_ipp "$2" || result=1
+			guard_unbind "$2" || return 1
+			drop_ipp "$2" || return 1
 			uci delete "p910nd.ty$2"
 			uci commit p910nd
-			refresh
-			return "$result";;
+			refresh;;
 		*) usage;;
 	esac
 }

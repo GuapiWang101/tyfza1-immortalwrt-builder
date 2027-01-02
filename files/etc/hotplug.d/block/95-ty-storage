@@ -31,11 +31,19 @@
 		/etc/init.d/ty-logs stop
 	fi
 	if [ "$(uci -q get ksmbd.ty_share.path)" = /tmp/run/ty-usb/data/Shared ]; then
-		if ready data; then
-			if ! /etc/init.d/ksmbd running; then
-				/etc/init.d/ksmbd start || logger -t ty-usb '共享启动失败'
-				discover=1
+		if /etc/init.d/ksmbd running && [ -e /etc/ksmbd/ksmbd.conf ]; then
+			# 配置中还有管理员共享时仅更新共享列表，不重启整个内核服务。
+			if /etc/init.d/ksmbd ty_refresh; then
+				discover=0
+			elif [ "$?" = 3 ]; then
+				/etc/init.d/wsdd2 stop
+				/etc/init.d/ksmbd stop
+			else
+				logger -t ty-usb '无法刷新共享列表，请检查共享配置和挂载状态'
 			fi
+		elif ready data; then
+			/etc/init.d/ksmbd start || logger -t ty-usb '共享启动失败'
+			discover=1
 		else
 			/etc/init.d/wsdd2 stop
 			/etc/init.d/ksmbd stop

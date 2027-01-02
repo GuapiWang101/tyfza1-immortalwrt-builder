@@ -10,7 +10,7 @@ valid_uuid() {
 	[ "${#1}" -ge 4 ] && [ "${#1}" -le 64 ]
 }
 volume() {
-	local dest uuid dev info
+	local dest uuid dev info table
 	valid_role "$1" || return 1
 	dest=$base/$1
 	[ ! -L "$dest" ] && [ ! -L "$base" ] || return 1
@@ -18,7 +18,11 @@ volume() {
 	[ "$(uci -q get "fstab.ty_$1.enabled")" = 1 ] || return 1
 	uuid=$(uci -q get "fstab.ty_$1.uuid") || return 1
 	valid_uuid "$uuid" || return 1
-	dev=$(mounts | awk -v d="$dest" '$2==d && $1 ~ /^\/dev\/sd[a-z]+[0-9]*$/ && $4 ~ /^rw(,|$)/ {print $1}') || return 1
+	# 先统计全部同路径挂载，再判定设备和读写状态，拒绝被其他卷覆盖的旧记录。
+	table=$(mounts) || return 1
+	dev=$(printf '%s\n' "$table" | awk -v d="$dest" '
+		$2==d { n++; if ($1 ~ /^\/dev\/sd[a-z]+[0-9]*$/ && $4 ~ /^rw(,|$)/) dev=$1 }
+		END { if (n != 1 || !dev) exit 1; print dev }') || return 1
 	is_block "$dev" || return 1
 	info=$(block info "$dev") || return 1
 	[ "$(printf '%s\n' "$info" | sed -n 's/.* UUID="\([^"]*\)".*/\1/p')" = "$uuid" ] || return 1
@@ -61,25 +65,31 @@ write_bind_config() {
 }
 rollback_bind() {
 	# 逐项尝试回滚并复核实际状态，不再用 || true 静默吞错。
-	local residual='' mounted
-	mounted=$(mounts | awk -v d="$dev" -v t="$base/$role" '$1==d && $2==t {print $1}')
-	if [ -n "$mounted" ]; then
+	local residual='' unknown='' mounted table sections
+	if ! table=$(mounts) || ! mounted=$(printf '%s\n' "$table" | awk -v t="$base/$role" '$2==t {print $1}'); then
+		unknown=' 卸载前挂载表不可读'
+	elif [ "$mounted" = "$dev" ]; then
 		if ! /usr/bin/umount "$base/$role" 2>/dev/null; then
 			residual="$residual 卸载失败($base/$role)"
 		fi
 	fi
-	if ! uci -q delete "fstab.ty_$role" 2>/dev/null; then
-		# 条目可能从未写入，由下方复核判定真实残留
-		:
-	fi
+	uci -q delete "fstab.ty_$role" 2>/dev/null || echo '绑定条目未删除或尚未写入，正在复核' >&2
 	if ! uci commit fstab 2>/dev/null; then
 		residual="$residual UCI 提交失败(fstab)"
 	fi
-	if mounts | awk -v t="$base/$role" '$2==t {seen=1} END{exit !seen}'; then
+	if ! table=$(mounts) || ! mounted=$(printf '%s\n' "$table" | awk -v t="$base/$role" '$2==t {print $1}'); then
+		unknown="$unknown 回滚后挂载表不可读"
+	elif [ -n "$mounted" ]; then
 		residual="$residual 挂载点仍占用($base/$role)"
 	fi
-	if uci -q get "fstab.ty_$role" >/dev/null 2>&1; then
+	if ! sections=$(uci -q show fstab); then
+		unknown="$unknown fstab 不可读"
+	elif uci -q get "fstab.ty_$role" >/dev/null 2>&1 || printf '%s\n' "$sections" | grep -q "^fstab\.ty_$role="; then
 		residual="$residual UCI 条目仍存在(fstab.ty_$role)"
+	fi
+	if [ -n "$unknown" ]; then
+		echo "回滚状态无法核验：${unknown# }$residual" >&2
+		return 2
 	fi
 	if [ -n "$residual" ]; then
 		echo "回滚存在残留：${residual# }" >&2
@@ -89,14 +99,15 @@ rollback_bind() {
 	return 0
 }
 bind_disk() {
-	local role="$1" uuid="$2" dev options gid uid
+	local role="$1" uuid="$2" dev options gid uid table
 	valid_role "$role" && valid_uuid "$uuid" || return 1
 	lock_dir || { echo '无法创建 root 专属锁目录' >&2; return 1; }
 	exec 8>/var/lock/ty-usb/ty-disks.lock
 	flock -x 8
 	dev=$(block info | awk -v u="$uuid" 'index($0, " UUID=\"" u "\"") && $1 ~ /^\/dev\/sd[a-z]+[0-9]*:$/ {sub(/:$/, "", $1);print $1}')
 	is_block "$dev" || { echo '找不到唯一的 USB 文件系统' >&2; return 1; }
-	if mounts | awk -v d="$dev" -v t="$base/$role" '$1==d || $2==t {seen=1} END{exit !seen}'; then
+	table=$(mounts) || { echo '无法读取挂载表，拒绝绑定' >&2; return 1; }
+	if printf '%s\n' "$table" | awk -v d="$dev" -v t="$base/$role" '$1==d || $2==t {seen=1} END{exit !seen}'; then
 		echo '分区或目标已挂载，请检查现有配置' >&2; return 1
 	fi
 	check_fstab "$uuid" "$role" "$dev" || return 1
@@ -115,24 +126,18 @@ bind_disk() {
 	[ ! -L "$base" ] && [ ! -L "$base/$role" ] || return 1
 	mkdir -p "$base/$role"
 	if ! write_bind_config; then
-		rollback_bind || true
 		echo '写入绑定配置失败' >&2
+		rollback_bind || return 1
 		return 1
 	fi
 	if ! block mount; then
-		if rollback_bind; then
-			echo '挂载执行失败，已完整回滚本次绑定配置' >&2
-		else
-			echo '挂载执行失败，回滚存在残留，请按上方提示手动处理' >&2
-		fi
+		echo '挂载执行失败' >&2
+		rollback_bind || return 1
 		return 1
 	fi
 	if ! volume "$role"; then
-		if rollback_bind; then
-			echo '挂载后 UUID 或写权限校验未通过，已完整回滚本次绑定配置' >&2
-		else
-			echo '挂载后 UUID 或写权限校验未通过，回滚存在残留，请按上方提示手动处理' >&2
-		fi
+		echo '挂载后 UUID 或写权限校验未通过' >&2
+		rollback_bind || return 1
 		return 1
 	fi
 	exec 8>&-

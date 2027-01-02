@@ -49,6 +49,10 @@ def verify_root(read, listing):
     require(b"[-sxun]" in read("bin/busybox"), "BusyBox 未启用兼容的 flock -n 支持")
     require(b"procd_set_param respawn" in read("etc/init.d/ty-logs"), "缺少日志恢复")
     require(b"ty-storage ready data" in read("etc/init.d/ksmbd"), "共享缺少挂载校验")
+    require(b"ty_refresh()" in read("etc/init.d/ksmbd") and
+            b"ksmbd.control -r" in read("etc/init.d/ksmbd"), "缺少托管共享热更新")
+    require(b"ty-mobile supervise" in read("etc/init.d/ty-mobile") and
+            b"binding_key" in ty_mobile, "缺少打印异常恢复或槽位身份保护")
     require(b"br-lan" in read("etc/init.d/wsdd2"), "发现服务缺少接口限制")
     require(b"Asia/Shanghai" in read("bin/config_generate"), "时区未生效")
     expected = (Path(__file__).resolve().parents[1] / "files/etc/ty-mobile.sha256").read_bytes()
@@ -59,6 +63,13 @@ def verify_root(read, listing):
         require(b"_universal._sub._ipp._tcp" in service and b"image/urf" in service
                 and b"image/pwg-raster" in service, f"{name} 打印广播不完整")
     require(b"8631, 8632" in read("etc/nftables.d/35-ty-usb.nft"), "打印端口缺少局域网保护")
+    scanner = read("usr/share/ty-mobile/scanner.service")
+    require(b'_uscan._tcp' in scanner and b'rs=eSCL' in scanner and b'<port>8632</port>' in scanner
+            and b'uuid=9a7c4e20-7040-4d3b-8f1a-04f901e90001' in scanner and b'note=TYFZA1' in scanner,
+            "扫描服务发现记录不完整")
+    require("etc/avahi/services/ty-scanner.service -> /var/run/ty-scanner.service" in listing and
+            b'ep_83' in ty_mobile and b'ep_04' in ty_mobile and b'01e9' in ty_mobile,
+            "缺少 DCP-7040 扫描接口核验或动态广播")
     tr = read("etc/init.d/transmission")
     guard = b'ty-storage guard "$cfg"'
     require(tr.count(guard) == 1 and tr.find(guard) < tr.find(b"mkdir -p") and

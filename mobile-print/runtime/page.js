@@ -9,6 +9,8 @@ const paperSize = byId('paper-size'), colorSel = byId('color'), qualitySel = byI
 const paperTypeSel = byId('paper-type'), fitCheck = byId('fit'), ecoCheck = byId('economode');
 const ecoWrap = byId('economode-wrap'), qualityWarn = byId('quality-warn'), optNote = byId('opt-note');
 const copiesSel = byId('copies');
+const previousJob = byId('previous-job');
+let trackedJob = '', separateJob = false;
 let submitting = false, canceling = false, refreshing = false;
 let valid = false, mime = '', receipt = '', pollTimer = null, pollStopAt = 0;
 let jobGen = 0, pollAbort = null, healthSeq = 0, healthAbort = null;
@@ -159,7 +161,7 @@ function syncOptions() {
   if (!sameModel) {
     fitCheck.checked = typeof saved.fit === 'boolean' ? saved.fit : (opts.fit ? !!opts.fit.default : true);
     ecoCheck.checked = typeof saved.economode === 'boolean' ? saved.economode : (opts.economode ? !!opts.economode.default : false);
-    if (typeof saved.copies === 'string' && ['1', '2', '3'].includes(saved.copies)) copiesSel.value = saved.copies;
+    copiesSel.value = ['1', '2', '3'].includes(saved.copies) ? saved.copies : '1';
   }
   lastOptModel = model;
   update();
@@ -247,13 +249,19 @@ function renderPrinters(printers) {
   return detailLines;
 }
 
+function announceJob(message, cls) {
+  if (!separateJob) return announce('result', message, cls);
+  previousJob.hidden = false;
+  announce('previous-job', '上一任务 ' + trackedJob + ' · ' + message, cls);
+}
+
 function showJobPayload(data) {
   const cls = data.done
     ? (data.state === 'completed'
         ? (data.severity === 'error' ? 'error' : (data.severity === 'warn' ? 'warn' : 'success'))
         : 'error')
     : (data.severity === 'error' ? 'error' : (data.severity === 'warn' ? 'warn' : ''));
-  announce('result', data.message || '任务状态已更新。', cls);
+  announceJob(data.message || '任务状态已更新。', cls);
   const lines = [];
   if (data.severity === 'error' || data.severity === 'warn' || data.state === 'aborted' || data.state === 'stopped' || data.last_error) {
     lines.push('[' + (data.job || '任务') + '] ' + (data.state || 'unknown'));
@@ -261,7 +269,7 @@ function showJobPayload(data) {
     if (data.cups_message) lines.push('服务消息: ' + data.cups_message);
     if (data.last_error) lines.push('近期报错: ' + data.last_error);
     if (data.printer_reasons && data.printer_reasons.length) lines.push('设备原因码: ' + data.printer_reasons.join(', '));
-    setDiag(lines, data.severity === 'error' || data.state === 'aborted' || data.state === 'stopped');
+    if (!separateJob) setDiag(lines, data.severity === 'error' || data.state === 'aborted' || data.state === 'stopped');
   }
   if (data.done) {
     stopPoll();
@@ -280,7 +288,7 @@ async function pollJob() {
   if (Date.now() > pollStopAt) {
     receipt = '';
     cancel.hidden = true;
-    announce('result', '状态跟踪已超时（5 分钟），请直接核对打印机。', 'warn');
+    announceJob('状态跟踪已超时（5 分钟），请直接核对打印机。', 'warn');
     update();
     return;
   }
@@ -310,7 +318,7 @@ async function pollJob() {
       stopPoll();
       receipt = '';
       cancel.hidden = true;
-      announce('result', msg, 'warn');
+      announceJob(msg, 'warn');
       update();
       return;
     }
@@ -333,7 +341,7 @@ async function pollJob() {
     } else {
       receipt = '';
       cancel.hidden = true;
-      announce('result', '状态跟踪已超时（5 分钟），请直接核对打印机。', 'warn');
+      announceJob('状态跟踪已超时（5 分钟），请直接核对打印机。', 'warn');
       update();
     }
   }
@@ -363,7 +371,7 @@ cancel.onclick = async () => {
       stopPoll();
       receipt = '';
       cancel.hidden = true;
-      announce('result','已取消队列任务，已送入打印机的页面可能继续打印。','success');
+      announceJob('已取消队列任务，已送入打印机的页面可能继续打印。','success');
     } else {
       let body = null;
       let msg = '未能取消，任务可能已完成或撤销权限已过期。';
@@ -372,7 +380,7 @@ cancel.onclick = async () => {
         if (body && body.message) msg = '未能取消：' + body.message;
       } catch {}
       if (myGen !== jobGen || receipt !== myReceipt) return;
-      announce('result', msg, 'error');
+      announceJob(msg, 'error');
       const shouldClear = r.status === 403 || r.status === 404 || (r.status === 409 && body && body.done === true);
       if (shouldClear) {
         stopPoll();
@@ -382,7 +390,7 @@ cancel.onclick = async () => {
     }
   } catch {
     if (myGen !== jobGen || receipt !== myReceipt) return;
-    announce('result','连接中断或超时，取消结果未知，请核对打印机。','error');
+    announceJob('连接中断或超时，取消结果未知，请核对打印机。','error');
   } finally {
     reqTimeout.done();
     canceling = false;
@@ -420,20 +428,20 @@ function resetFile() {
 
 // 单一状态计算函数：提交态、取消态、刷新态统一决定所有控件禁用状态。
 function update() {
+  choices.forEach(r => { r.disabled = submitting || refreshing || !available.has(r.value); });
   const cur = selected();
   const model = cur ? cur.value : '';
   const opts = model ? printerOptions[model] : null;
   const hasOpts = !!opts;
   const locked = submitting;
   byId('warn').hidden = model !== 'epson';
-  choices.forEach(r => { r.disabled = submitting || refreshing || !available.has(r.value); });
-  send.disabled = submitting || canceling || refreshing || !valid || !selected();
+  send.disabled = submitting || canceling || refreshing || !valid || !cur;
   cancel.disabled = submitting || canceling || !receipt;
   refresh.disabled = submitting || refreshing;
   file.disabled = submitting;
   const devices = byId('devices');
   if (devices) devices.disabled = submitting;
-  copiesSel.disabled = submitting;
+  copiesSel.disabled = submitting || !cur;
   paperSize.disabled = locked || !hasOpts;
   qualitySel.disabled = locked || !hasOpts;
   paperTypeSel.disabled = locked || !hasOpts;
@@ -487,6 +495,12 @@ async function queues(keepDiag = false) {
       announce('connection', data.service_error || '当前无可用打印队列，请查看上方设备报错。', 'error');
       return;
     }
+    if (!selected() && file.files[0]) {
+      choices.forEach(r => { r.checked = false; });
+      syncOptions();
+      announce('connection', '文件已保留，请重新选择可用的打印机。', 'warn');
+      return;
+    }
     if (!selected()) ready[0].checked = true;
     syncOptions();
     const warnCount = Object.values(printers).filter(p => p && p.severity === 'warn').length;
@@ -520,6 +534,7 @@ async function queues(keepDiag = false) {
 
 file.onchange = async () => {
   const f = file.files[0];
+  if (receipt) separateJob = true;
   valid = false;
   mime = '';
   update();
@@ -591,6 +606,10 @@ document.querySelector('form').onsubmit = async e => {
       setDiag([], false);
       stopPoll();
       receipt = issued;
+      trackedJob = job;
+      separateJob = false;
+      previousJob.hidden = true;
+      previousJob.textContent = '';
       cancel.hidden = !receipt;
       cancel.textContent = job ? ('取消任务 ' + job) : '取消任务';
       file.value = '';

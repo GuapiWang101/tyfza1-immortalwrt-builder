@@ -439,6 +439,7 @@ uci() {{ echo "UCI:$*"; if [ "$1" = "-q" ] && [ "$2" = get ]; then return 1; fi;
             dict(meta, supported_devices=[]),
             dict(meta, supported_devices=['tianyi,tyfza1-2p5g', 1]),
             dict(meta, supported_devices=['tianyi,tyfza1-2p5g-asic']),
+            dict(meta, supported_devices=['tianyi,tyfza1-2p5g', 'tianyi,tyfza1-2p5g-asic']),
             {k: v for k, v in meta.items() if k != 'supported_devices'},
         ]
         for bad in bad_meta:
@@ -1220,6 +1221,11 @@ uci() {{
                  'supported_devices': ['youhua,pt1500-h10-2p5g'], 'version': other_version}
         # TYFZA1 保持默认精确校验
         release.verify_fw_trailer(build(ty), 'tianyi,tyfza1-2p5g')
+        mixed = ['tianyi,tyfza1-2p5g', 'tianyi,tyfza1-2p5g-asic']
+        with self.assertRaisesRegex(ValueError, 'supported_devices'):
+            release.verify_fw_trailer(build(dict(ty, supported_devices=mixed)), mixed[0], profile_devices=mixed)
+        with self.assertRaisesRegex(ValueError, 'supported_devices'):
+            release.verify_fw_trailer(build(ty), mixed[0], profile_devices=mixed)
         with self.assertRaisesRegex(ValueError, 'board'):
             release.verify_fw_trailer(build(other), 'youhua,pt1500-h10-2p5g')
         # 其他机型按自身 board/compatible 校验

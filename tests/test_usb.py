@@ -71,6 +71,12 @@ uci() {
         (self.root / "data/Downloads").symlink_to(self.root)
         self.guard(False)
 
+    def test_stacked_mounts(self):
+        for name, mode in [('tmpfs', 'rw'), ('/dev/sdb1', 'ro'), ('/dev/sdb1', 'rw')]:
+            with self.subTest(device=name, mode=mode):
+                self.guard(False, devname='/dev/sda1 ' + str(self.root / 'data') + ' ext4 rw 0 0\n' + name,
+                           mode=mode)
+
     def test_auth(self):
         self.guard(False, auth="false")
         self.guard(False, configured="no")

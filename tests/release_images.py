@@ -124,10 +124,10 @@ def verify_fit(data, devices, recovery, board=BOARD, target=TARGET):
         fs = part('loadables', b'filesystem')
         check(fs.startswith(b'hsqs') and 96 < struct.unpack_from('<Q', fs, 40)[0] <= len(fs),
               'SquashFS 长度无效')
-        verify_fw_trailer(data, compatible[0], board=board, target=target)
+        verify_fw_trailer(data, compatible[0], board=board, target=target, profile_devices=devices)
 
 
-def verify_fw_trailer(data, expected_compat, board=BOARD, target=TARGET):
+def verify_fw_trailer(data, expected_compat, board=BOARD, target=TARGET, profile_devices=None):
     """校验 OpenWrt fwtool FWx0 尾部元数据 CRC32 与关键字段类型/取值。
 
     board/target 必须对应当前打包的机型：stage() 按 profiles.json 的当前 board 传入，
@@ -155,6 +155,11 @@ def verify_fw_trailer(data, expected_compat, board=BOARD, target=TARGET):
         check(isinstance(version.get(key), str) and version[key], f'升级元数据 version.{key} 无效')
     check(version['target'] == target, f'升级元数据 target 不匹配: {version["target"]!r} != {target!r}')
     check(version['board'] == board, f'升级元数据 board 不匹配: {version["board"]!r} != {board!r}')
+    allowed = profile_devices if profile_devices is not None else [expected_compat]
+    check(len(devices) == len(set(devices)) and set(devices) == set(allowed),
+          '升级元数据 supported_devices 与机型清单不一致')
+    if board == BOARD:
+        check(devices == ['tianyi,tyfza1-2p5g'], 'FPGA 机型不能声明其他 supported_devices')
 
 
 def stage(folder, output, profile):

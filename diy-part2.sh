@@ -150,7 +150,7 @@ def patch_service(name, template, edits):
     content = source.read_text()
     for old, new in edits:
         if content.count(old) != 1:
-            fail(f"{source} 中的 {name} 服务插入点不唯一")
+            fail(f"{source} 中的 {name} 服务插入点 {old!r} 命中 {content.count(old)} 处")
         content = content.replace(old, new)
     target = Path("files/etc/init.d") / name
     with target.open("x") as out:
@@ -159,6 +159,25 @@ def patch_service(name, template, edits):
 
 
 patch_service("ksmbd", "ksmbd-tools/files/ksmbd.init", [
+    ('service_triggers()\n{', r'''extra_command "ty_refresh" "更新托管磁盘共享"
+ty_refresh() {
+	local cfg=/etc/ksmbd/ksmbd.conf before after
+	# 管理员自建静态配置由其自行管理，不能用自动生成的 UCI 配置覆盖。
+	[ -L "$cfg" ] || return 0
+	[ "$(readlink -f "$cfg")" = "$(readlink -f /var/etc/ksmbd/ksmbd.conf)" ] || return 0
+	before=$(sha256sum "$cfg") || return 1
+	init_config || return 1
+	after=$(sha256sum "$cfg") || return 1
+	awk '/^\[[^]]+\]/ && tolower($0) !~ /^\[global\]/ {seen=1} END {if (!seen) exit 3}' "$cfg" || return $?
+	if [ "$before" != "$after" ] || [ -e /var/run/ty-smb-reload.pending ]; then
+		touch /var/run/ty-smb-reload.pending || return 1
+		/usr/sbin/ksmbd.control -r || return 1
+		rm /var/run/ty-smb-reload.pending || return 1
+	fi
+}
+
+service_triggers()
+{'''),
     ('config_get_sane name "$1" name', '''case "$1" in
 		ty_share|ty_downloads)
 			/usr/libexec/ty-storage ready data || return 0
@@ -197,7 +216,7 @@ static = Path("files/usr/share/ty-smb.service")
 static.parent.mkdir(parents=True, exist_ok=True)
 advert.rename(static)
 advert.symlink_to("/var/run/ty-smb.service")
-for model in ("brother", "epson"):
+for model in ("brother", "epson", "scanner"):
     (advert.parent / f"ty-{model}.service").symlink_to(f"/var/run/ty-{model}.service")
 PY
 echo "diy-part2.sh 完成"
