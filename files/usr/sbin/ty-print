@@ -61,7 +61,7 @@ refresh() {
 	done
 	/etc/init.d/p910nd start 9>&-
 	if [ "$(uci -q get ty_mobile.main.enabled)" = 1 ]; then
-		/etc/init.d/ty-mobile running >/dev/null 2>&1 || /etc/init.d/ty-mobile start 9>&- || logger -t ty-print '更新手机队列失败'
+		/etc/init.d/ty-mobile reload 9>&- || logger -t ty-print '更新手机队列失败'
 	fi
 }
 # 就绪检查使用本地套接字，避免进程已存在但尚不能管理队列。

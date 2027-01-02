@@ -565,21 +565,96 @@ def queue_gate_commands(queue, enable):
     return [['/usr/sbin/cupsreject', '-h', CUPS, queue], ['/usr/sbin/cupsdisable', '-h', CUPS, queue]]
 
 
+def default_state_path():
+    host_dir = Path('/state')
+    if host_dir.is_dir() and os.access(host_dir, os.W_OK):
+        return host_dir / 'ty-mobile-state.json'
+    return JOBS / 'state/ty-mobile-state.json'
+
+
+def load_mobile_state(path=None):
+    target = Path(path) if path is not None else default_state_path()
+    try:
+        raw = json.loads(target.read_text('utf-8'))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_mobile_state(data, path=None):
+    target = Path(path) if path is not None else default_state_path()
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name('.' + target.name + '.part')
+        payload = json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2).encode('utf-8')
+        with tmp.open('wb') as fp:
+            fp.write(payload)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp, target)
+    except OSError as err:
+        print('持久化移动队列状态失败', err, file=sys.stderr)
+
+
+def read_printers_options(printers_conf=None):
+    """提取 cupsd 持久化后的自定义 Option 行，排除瞬态状态（P1-08）。"""
+    path = Path(printers_conf) if printers_conf is not None else (JOBS / 'etc/printers.conf')
+    result = {}
+    current = None
+    try:
+        for line in path.read_text('utf-8', 'replace').splitlines():
+            s = line.strip()
+            m = re.fullmatch(r'<Printer\s+([a-z0-9_-]+)>', s, re.I)
+            if m:
+                current = m.group(1).lower()
+                continue
+            if s == '</Printer>':
+                current = None
+                continue
+            if current and s.startswith('Option ') and '\n' not in s and '\r' not in s:
+                result.setdefault(current, []).append(s)
+    except OSError:
+        return {}
+    return result
+
+
 class QueueGate:
-    """把设备在线/型号/端口/卷状态同步到移动 CUPS 队列接单状态。"""
+    """把设备在线/型号/端口/卷状态同步到移动 CUPS 队列接单状态，并持久化管理员手动暂停与自定义队列参数。"""
 
     def __init__(self, queues, tcp_path='/proc/net/tcp', ports_path='/jobs/ports.json',
-                 runner=None, interval=GATE_INTERVAL, sink=None):
+                 runner=None, interval=GATE_INTERVAL, sink=None, state_path=None):
         self.queues = dict(queues)
         self.tcp_path = tcp_path
         self.ports_path = ports_path
         self.runner = subprocess.run if runner is None else runner
         self.interval = interval
         self.sink = sink
+        self.state_path = state_path
         # True=已开放接单，False=已停用拒收，None=上次切换不完整（未知，下次无论目标是否反转都重发命令）
         self.open = {key: False for key in self.queues}
         self.manual = {}
+        self._last_opts = {}
         self.lock = threading.Lock()
+        if state_path is not None:
+            saved = load_mobile_state(state_path)
+            raw_manual = saved.get('manual')
+            if isinstance(raw_manual, dict):
+                for q, vals in raw_manual.items():
+                    if q in self.queues and isinstance(vals, list) and len(vals) == 2:
+                        r_ok, a_ok = bool(vals[0]), bool(vals[1])
+                        if not (r_ok and a_ok):
+                            self.manual[q] = (r_ok, a_ok)
+
+    def _persist_state(self):
+        if self.state_path is None:
+            return
+        state = load_mobile_state(self.state_path)
+        state['manual'] = {q: [bool(v[0]), bool(v[1])] for q, v in self.manual.items()}
+        opts = read_printers_options()
+        if opts:
+            state['queue_options'] = opts
+            self._last_opts = opts
+        save_mobile_state(state, self.state_path)
 
     def _log(self, message):
         stream = self.sink if self.sink is not None else sys.stderr
@@ -614,12 +689,22 @@ class QueueGate:
         except (OSError, ValueError, http.client.HTTPException, KeyError, IndexError) as err:
             self._log(f'队列 {queue} 无法核对 CUPS 状态：{err}')
             return current
+        changed = False
         if current is True:
             if running and accepting:
-                self.manual.pop(queue, None)
+                if queue in self.manual:
+                    self.manual.pop(queue, None)
+                    changed = True
             elif self.manual.get(queue) != (running, accepting):
                 self.manual[queue] = (running, accepting)
-                self._log(f'队列 {queue} 已暂停或拒收，保留现有设置')
+                changed = True
+                self._log(f'队列 {queue} 已暂停或拒收，保留并持久化现有设置')
+        if changed:
+            self._persist_state()
+        elif self.state_path is not None:
+            opts = read_printers_options()
+            if opts and opts != self._last_opts:
+                self._persist_state()
         if not want and (running or accepting):
             return None
         return current
@@ -751,14 +836,20 @@ class CupsLogWatch:
                 pass
 
 
-def prepare(address, queues):
+def prepare(address, queues, saved_options=None):
     for name in ('etc/ppd', 'spool/tmp', 'state', 'cache'):
         (JOBS / name).mkdir(parents=True, exist_ok=True)
+    saved_options = saved_options if isinstance(saved_options, dict) else {}
     entries = []
     for key, slot in queues.items():
         if key not in MODELS or slot not in ('0', '1', '2'):
             raise ValueError('未识别的打印槽位')
         shutil.copyfile(ROOT / (key + '.ppd'), JOBS / 'etc/ppd' / (key + '.ppd'))
+        extra_lines = []
+        for line in saved_options.get(key, []):
+            if isinstance(line, str) and line.startswith('Option ') and '\n' not in line and '\r' not in line:
+                extra_lines.append(line + '\n')
+        extra_block = ''.join(extra_lines)
         entries.append(f"""<Printer {key}>
 Info {MODELS[key]}
 Type {12 if key == "epson" else 4}
@@ -768,7 +859,7 @@ Accepting No
 Shared Yes
 ErrorPolicy abort-job
 JobSheets none none
-</Printer>
+{extra_block}</Printer>
 """)
     (JOBS / 'etc/printers.conf').write_text(''.join(entries))
     (JOBS / 'etc/cupsd.conf').write_text((ROOT / 'cupsd.conf').read_text().replace('LAN_ADDRESS', address))
@@ -1216,8 +1307,14 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def allowed(self):
-        host = self.headers.get('Host', '')
-        return host in self.server.hosts and self.headers.get('Origin', 'http://' + host) == 'http://' + host
+        host = self.headers.get('Host', '').strip().lower()
+        allowed_set = {h.lower() for h in self.server.hosts}
+        if host not in allowed_set:
+            return False
+        origin = self.headers.get('Origin')
+        if origin is None:
+            return True
+        return origin.strip().lower() == 'http://' + host
 
     def job_status(self):
         ticket = self.headers.get('X-Print-Receipt', '')
@@ -1476,6 +1573,16 @@ class Handler(BaseHTTPRequestHandler):
                 upload_slots.release()
 
 
+def allowed_hosts(address, hostname=None):
+    hosts = {address + ':8632'}
+    raw_host = socket.gethostname() if hostname is None else hostname
+    label = (raw_host or '').split('.')[0].strip().lower()
+    if re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label):
+        hosts.add(f'{label}.local:8632')
+        hosts.add(f'{label}.local.:8632')
+    return hosts
+
+
 def main():
     # -I 模式下只从固件只读目录加载配套扫描模块。
     sys.path.insert(0, str(ROOT))
@@ -1484,6 +1591,9 @@ def main():
     queues = dict(arg.split('=', 1) for arg in sys.argv[2:])
     if not queues or len(set(queues.values())) != len(queues):
         raise ValueError('槽位缺失或重复')
+    scanner_uuid = os.environ.get('TY_SCANNER_UUID', '').strip() or None
+    scanner_serial = os.environ.get('TY_SCANNER_SERIAL', '').strip() or None
+    local_hostname = os.environ.get('TY_HOSTNAME', '').strip() or None
     os.umask(0o077)
     os.chdir(JOBS)
     if os.getuid() == 0:
@@ -1492,10 +1602,14 @@ def main():
         os.setuid(7)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     resource.setrlimit(resource.RLIMIT_AS, (224 << 20, 224 << 20))
-    resource.setrlimit(resource.RLIMIT_FSIZE, (96 << 20, 96 << 20))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (256 << 20, 256 << 20))
     os.environ.clear()
     os.environ.update(PATH='/usr/sbin:/usr/bin:/sbin:/bin', HOME='/jobs', LANG='C', MALLOC_ARENA_MAX='2', TMPDIR='/jobs/spool/tmp')
-    prepare(address, queues)
+    state_path = default_state_path()
+    saved_state = load_mobile_state(state_path)
+    if not scanner_uuid:
+        scanner_uuid = saved_state.get('scanner_uuid') if isinstance(saved_state.get('scanner_uuid'), str) else None
+    prepare(address, queues, saved_options=saved_state.get('queue_options'))
     args = ['/usr/sbin/cupsd', '-s', '/jobs/etc/cups-files.conf', '-c', '/jobs/etc/cupsd.conf']
     subprocess.run(args + ['-t'], check=True)
     def terminate(*_):
@@ -1506,8 +1620,8 @@ def main():
     cups = subprocess.Popen(args + ['-f'], stderr=subprocess.PIPE, start_new_session=True)
     watcher = threading.Thread(target=logwatch.pump, args=(cups.stderr,), daemon=True)
     watcher.start()
-    gate = QueueGate(queues)
-    scanner = Scanner(JOBS, address, 'brother' in queues)
+    gate = QueueGate(queues, state_path=state_path)
+    scanner = Scanner(JOBS, address, 'brother' in queues, scanner_uuid=scanner_uuid, serial=scanner_serial)
     gate_stop = threading.Event()
     threading.Thread(target=gate.run, args=(gate_stop,), daemon=True).start()
     try:
@@ -1516,7 +1630,7 @@ def main():
             web.queues = queues
             web.scanner = scanner
             web.logwatch = logwatch
-            web.hosts = {address + ':8632'}
+            web.hosts = allowed_hosts(address, local_hostname)
             web.timeout = 1
             while cups.poll() is None:
                 web.handle_request()
@@ -1524,14 +1638,27 @@ def main():
         raise RuntimeError('CUPS 意外退出')
     finally:
         gate_stop.set()
-        scanner.close()
+        gate._persist_state()
+        # 并行关闭扫描任务与 CUPS 进程组，总退出预算控制在 6 秒内，严防宿主强杀遗留孤儿进程（P1-06）。
+        close_thread = threading.Thread(target=scanner.close, args=(4.0,), daemon=True)
+        close_thread.start()
         if cups.poll() is None:
-            os.killpg(cups.pid, signal.SIGTERM)
             try:
-                cups.wait(timeout=6)
+                os.killpg(cups.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                cups.wait(timeout=4.0)
             except subprocess.TimeoutExpired:
-                os.killpg(cups.pid, signal.SIGKILL)
-                cups.wait()
+                try:
+                    os.killpg(cups.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    cups.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    pass
+        close_thread.join(timeout=4.5)
 
 
 if __name__ == '__main__':

@@ -126,7 +126,7 @@ function pdfFile(name = 'doc.pdf') {
   };
 }
 
-function createApp({ prefs = null, storageThrows = false } = {}) {
+function createApp({ prefs = null, session = null, storageThrows = false } = {}) {
   const elements = new Map();
   const get = (id, tag) => {
     if (!elements.has(id)) elements.set(id, new Element(id, tag));
@@ -183,6 +183,18 @@ function createApp({ prefs = null, storageThrows = false } = {}) {
         getItem(key) { return store.has(key) ? store.get(key) : null; },
         setItem(key, value) { store.set(key, String(value)); },
       };
+  const sessionStore = new Map(Object.entries(session || {}));
+  const sessionStorage = storageThrows
+    ? {
+        getItem() { throw new Error('denied'); },
+        setItem() { throw new Error('denied'); },
+        removeItem() { throw new Error('denied'); },
+      }
+    : {
+        getItem(key) { return sessionStore.has(key) ? sessionStore.get(key) : null; },
+        setItem(key, value) { sessionStore.set(key, String(value)); },
+        removeItem(key) { sessionStore.delete(key); },
+      };
 
   const timers = new Map();
   let timerSeq = 1;
@@ -228,6 +240,7 @@ function createApp({ prefs = null, storageThrows = false } = {}) {
   const context = vm.createContext({
     document: doc,
     localStorage,
+    sessionStorage,
     fetch: fetchFake,
     setTimeout: setTimeoutFake,
     clearTimeout: clearTimeoutFake,
@@ -243,6 +256,7 @@ function createApp({ prefs = null, storageThrows = false } = {}) {
     Error,
     String,
     Boolean,
+    Number,
     console,
   });
   vm.runInContext(source, context, { filename: PAGE });
@@ -255,6 +269,7 @@ function createApp({ prefs = null, storageThrows = false } = {}) {
     requests,
     runDelayed,
     store,
+    sessionStore,
     timers,
     doc,
   };
@@ -496,6 +511,45 @@ async function scenarioLocalStoragePrefs() {
   blocked.get('paper-size').onchange();
 }
 
+async function scenarioSessionReceiptRecovery() {
+  // P3-03: 提交打印后回执写入 sessionStorage；刷新后自动恢复查询并可取消；完成或过期后自动清除
+  const app = createApp();
+  await loadReady(app);
+  await chooseFile(app);
+  const sub = await submit(app, r => r.url.startsWith('/api/print/brother/1'));
+  respond(sub.request, 202, { job: 'brother-42', receipt: 'tok42', summary: 'A4' });
+  await sub.promise;
+  await settle();
+  const savedRaw = app.sessionStore.get('ty-print-receipt-v1');
+  assert(savedRaw, '提交 202 后应保存打印回执到 sessionStorage');
+  const saved = JSON.parse(savedRaw);
+  assert.strictEqual(saved.receipt, 'tok42');
+  assert.strictEqual(saved.job, 'brother-42');
+  assert(saved.pollStopAt > Date.now());
+
+  // 模拟刷新页面：新实例从 sessionStorage 自动恢复跟踪与取消按钮
+  const reloaded = createApp({ session: { 'ty-print-receipt-v1': savedRaw } });
+  const restoredPoll = pendingRequest(reloaded, r => r.url === '/api/job');
+  assert(restoredPoll, '页面刷新后应立即向后端确认打印任务状态');
+  assert.strictEqual(restoredPoll.options.headers['X-Print-Receipt'], 'tok42');
+  assert.strictEqual(reloaded.get('cancel').hidden, false);
+  await loadReady(reloaded);
+  respond(restoredPoll, 200, { done: true, state: 'completed', message: '已打印完成', job: 'brother-42' });
+  await settle();
+  assert.strictEqual(reloaded.sessionStore.has('ty-print-receipt-v1'), false, '任务完成后应清除回执');
+  assert.strictEqual(reloaded.get('cancel').hidden, true);
+
+  // 已过期的 sessionStorage 回执自动丢弃，不发 /api/job
+  const expired = createApp({
+    session: {
+      'ty-print-receipt-v1': JSON.stringify({ receipt: 'oldTok', job: 'brother-1', pollStopAt: Date.now() - 1000 }),
+    },
+  });
+  await loadReady(expired);
+  assert(!expired.requests.some(r => r.url === '/api/job'), '过期回执不应发查询请求');
+  assert.strictEqual(expired.sessionStore.has('ty-print-receipt-v1'), false, '过期回执应被清理');
+}
+
 async function main() {
   const scenarios = [
     scenarioCancelDropsLatePoll403,
@@ -504,6 +558,7 @@ async function main() {
     scenarioNewSubmitFailureNotOverwrittenByOldCompletion,
     scenarioExplicitSwitchWithFile,
     scenarioLocalStoragePrefs,
+    scenarioSessionReceiptRecovery,
   ];
   for (const scenario of scenarios) {
     await scenario();

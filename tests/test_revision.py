@@ -677,7 +677,7 @@ config_get_bool() {{
         script = (ROOT / 'files/usr/sbin/ty-mobile').read_text()
         cleanup = script.split('cleanup() {')[1].split('\n}\n')[0]
         monitor_wait = cleanup.index('wait "$port_mon"')
-        link_rm = cleanup.index('rm "/var/run/ty-$q.service"')
+        link_rm = cleanup.index('rm -f "/var/run/ty-$q.service"')
         self.assertLess(monitor_wait, link_rm)
         self.assertLess(cleanup.index('notify_avahi'), cleanup.index('kill -TERM "$child"'))
 

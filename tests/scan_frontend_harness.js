@@ -439,16 +439,17 @@ async function scenarioScanAndCopyAutoSubmits() {
 }
 
 async function scenarioScanLocalStoragePrefsAndFallback() {
+  // P2-02: 仅 Grayscale8 同时支持亮度与对比度，RGB24 会自动禁用并归零
   const good = {
-    source: 'Feeder', paper: 'Legal', color: 'RGB24', dpi: '600', format: 'png', pages: 12,
+    source: 'Feeder', paper: 'Legal', color: 'Grayscale8', dpi: '400', format: 'png', pages: 12,
     brightness: -10, contrast: 20, ocr: true, copies: 7,
   };
-  const app = createApp({ store: { 'ty-scan-options': JSON.stringify({ ...good, dpi: 600 }) } });
+  const app = createApp({ store: { 'ty-scan-options': JSON.stringify({ ...good, dpi: 400 }) } });
   await loadDevice(app);
   assert.strictEqual(app.get('source').value, 'Feeder');
   assert.strictEqual(app.get('paper').value, 'Legal');
-  assert.strictEqual(app.get('color').value, 'RGB24');
-  assert.strictEqual(app.get('dpi').value, '600');
+  assert.strictEqual(app.get('color').value, 'Grayscale8');
+  assert.strictEqual(app.get('dpi').value, '400');
   assert.strictEqual(app.get('format').value, 'png');
   assert.strictEqual(app.get('pages').value, '12');
   assert.strictEqual(app.get('brightness').value, '-10');
@@ -522,24 +523,46 @@ async function scenarioScanLocalStoragePrefsAndFallback() {
 async function scenarioScan600DpiColorHint() {
   const app = createApp();
   await loadDevice(app);
+  // P1-09: 灰度模式下 600 dpi 被禁用，强制回落 400 dpi
   app.get('dpi').value = '600';
   app.get('dpi').oninput();
-  assert(!app.get('feed-note').textContent.includes('600 dpi 彩色'), '灰度 600 dpi 只给简短提示');
+  assert.strictEqual(app.get('dpi').value, '400', '灰度模式不允许 600 dpi');
+  assert.strictEqual(app.get('dpi').options.find(o => o.value === '600').disabled, true);
+  assert(app.get('feed-note').textContent.includes('灰度模式最高 400 dpi'));
   assert(app.get('feed-note').textContent.includes('高分辨率消耗更多内存'));
+
+  // 切换到彩色后 600 dpi 解锁，亮度与对比度自动禁用归零（P2-02）
+  app.get('brightness').value = '15';
+  app.get('contrast').value = '-20';
   app.get('color').value = 'RGB24';
   app.get('color').oninput();
+  assert.strictEqual(app.get('dpi').options.find(o => o.value === '600').disabled, false);
+  assert.strictEqual(app.get('brightness').disabled, true);
+  assert.strictEqual(app.get('contrast').disabled, true);
+  assert.strictEqual(app.get('brightness').value, '0');
+  assert.strictEqual(app.get('contrast').value, '0');
+
+  app.get('dpi').value = '600';
+  app.get('dpi').oninput();
   const note = app.get('feed-note').textContent;
   assert(note.includes('600 dpi 彩色占用路由器内存与时间较多，单次建议 1–3 页；若内存不足请降至 300 dpi 或灰度'), note);
   assert.strictEqual(app.get('print').disabled, false, '不禁用提交');
   assert.strictEqual(app.get('scan-copy').disabled, false);
   assert.strictEqual(app.get('dpi').value, '600');
+
+  // 切换到黑白后，仅亮度可用、对比度禁用（P2-02）
+  app.get('color').value = 'BlackAndWhite1';
+  app.get('color').oninput();
+  assert.strictEqual(app.get('brightness').disabled, false);
+  assert.strictEqual(app.get('contrast').disabled, true);
+
   app.get('dpi').value = '400';
   app.get('dpi').oninput();
   assert(!app.get('feed-note').textContent.includes('600 dpi 彩色'));
   assert(app.get('feed-note').textContent.includes('高分辨率消耗更多内存'));
   app.get('dpi').value = '300';
   app.get('dpi').oninput();
-  assert(!app.get('feed-note').textContent.includes('内存'));
+  assert(!app.get('feed-note').textContent.includes('高分辨率'));
 }
 
 async function scenarioScanSpaceAndBusyErrors() {
@@ -557,6 +580,13 @@ async function scenarioScanSpaceAndBusyErrors() {
   assert(app.get('device').textContent.includes('正在处理任务'));
   assert.strictEqual(app.get('print').disabled, true, '设备忙时禁用');
   assert.strictEqual(app.get('scan-copy').disabled, true);
+  // P2-11: 设备忙时自动轮询恢复，设备空闲后自动解锁开始按钮
+  assert(app.hasTimer(1500), '设备忙时应自动安排状态恢复轮询');
+  assert(app.runDelayed(1500));
+  await settle();
+  respond(pending(app, isDevice), 200, ONLINE);
+  await settle();
+  assert.strictEqual(app.get('print').disabled, false, '设备空闲后应自动解锁');
 
   const net = createApp();
   await loadDevice(net);
@@ -565,6 +595,79 @@ async function scenarioScanSpaceAndBusyErrors() {
   pending(net, isStart).reject(new TypeError('network'));
   await settle();
   assert(net.get('result').textContent.includes('启动结果未知'), net.get('result').textContent);
+}
+
+async function scenarioScanCancelPendingAndRecovery() {
+  // P2-11: 取消进行中任务时，服务端返回 deleted:false / 正在取消，页面保留取消中状态直至终态和设备空闲
+  const app = createApp();
+  await loadDevice(app);
+  await startScan(app);
+  app.get('cancel').onclick();
+  await settle();
+  respond(pending(app, isAction(ID, 'delete')), 200, { message: '正在取消', deleted: false });
+  await settle();
+  assert.strictEqual(app.get('print').disabled, true, '取消等待期间不得允许重复开始');
+  assert.strictEqual(app.get('cancel').hidden, false);
+  assert.strictEqual(app.get('cancel').disabled, true);
+  assert(app.hasTimer(1500), '取消等待期间必须继续轮询终态');
+
+  // 第一次轮询仍处于 scanning：继续等待
+  await poll(app, ID, 200, snapshot('scanning', { pages: 1 }));
+  assert(app.get('result').textContent.includes('正在取消扫描'));
+  assert(app.hasTimer(1500));
+
+  // 第二次轮询确认终态 canceled：自动清理并刷新设备直到空闲
+  assert(app.runDelayed(1500));
+  await settle();
+  respond(pending(app, isPoll(ID)), 200, snapshot('canceled', { message: '扫描已取消' }));
+  await settle();
+  const cleanup = pending(app, isAction(ID, 'delete'));
+  assert(cleanup, '终态后应发送清理删除请求');
+  respond(cleanup, 200, { message: '已删除', deleted: true });
+  await settle();
+  const refBusy = pending(app, isDevice);
+  assert(refBusy, '终态清理后应刷新设备状态');
+  respond(refBusy, 200, { ...ONLINE, busy: true });
+  await settle();
+  assert.strictEqual(app.get('print').disabled, true);
+  assert(app.hasTimer(1500), '设备尚未空闲时继续定时刷新');
+  assert(app.runDelayed(1500));
+  await settle();
+  respond(pending(app, isDevice), 200, ONLINE);
+  await settle();
+  assert.strictEqual(app.get('print').disabled, false, '设备真正空闲后恢复可扫描');
+}
+
+async function scenarioScanOutOfOrderPollNoRollback() {
+  // P2-12: 手动刷新与定时轮询并发时，后到达的旧响应不得将已 ready 结果回退为 scanning
+  const app = createApp();
+  await loadDevice(app);
+  await startScan(app);
+  assert(app.runDelayed(1500));
+  await settle();
+  const stalePoll = pending(app, isPoll(ID));
+  assert(stalePoll, '第一次定时轮询在途');
+
+  // 用户手动点击刷新，触发较新的 poll
+  app.get('reload').onclick();
+  await settle();
+  respond(pending(app, isDevice), 200, ONLINE);
+  await settle();
+  const freshPoll = pending(app, isPoll(ID));
+  assert(freshPoll && freshPoll !== stalePoll, '手动刷新触发了更新的轮询请求');
+
+  // 新请求先返回 ready
+  respond(freshPoll, 200, snapshot('ready', { pages: 2 }));
+  await settle();
+  assert.strictEqual(app.get('output').hidden, false, '应显示扫描结果');
+  assert.strictEqual(app.get('counter').textContent, '1 / 2');
+
+  // 旧请求随后迟到返回 scanning
+  respond(stalePoll, 200, snapshot('scanning', { pages: 1 }));
+  await settle();
+  assert.strictEqual(app.get('output').hidden, false, '旧响应绝不能隐藏已完成的结果');
+  assert.strictEqual(app.get('counter').textContent, '1 / 2');
+  assert(!app.hasTimer(1500), '不得被旧响应重新拉起轮询');
 }
 
 const scenarios = [
@@ -577,6 +680,8 @@ const scenarios = [
   scenarioScanLocalStoragePrefsAndFallback,
   scenarioScan600DpiColorHint,
   scenarioScanSpaceAndBusyErrors,
+  scenarioScanCancelPendingAndRecovery,
+  scenarioScanOutOfOrderPollNoRollback,
 ];
 
 (async () => {

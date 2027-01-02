@@ -134,9 +134,9 @@ ty-mobile status
 
 ### eSCL 协议行为
 
-- 访问入口为 `http://<路由器LAN IP>:8632/eSCL`，扫描仪 UUID 固定为 `9a7c4e20-7040-4d3b-8f1a-04f901e90001`。请求须使用路由器 LAN IP 或 `<主机名>.local` 访问，带 `Origin` 头的跨站浏览器请求会被拒绝。
-- 能力包含 `SupportedIntents`（Document、TextAndGraphic、Photo、Preview）。`Intent=Preview` 的分辨率最高按 150 dpi 处理。状态接口提供任务编号、状态原因和已传输张数。
-- JPEG 与 PNG 按页渐进交付，客户端可在扫描后续页时取走已完成的页面，未就绪时返回 503 并要求 1 秒后重试。PDF 必须等全部页面处理完成后整份交付，取走后该任务不再提供文档。客户端可用 DELETE 取消任务。
+- 访问入口为 `http://<路由器LAN IP>:8632/eSCL`（也支持 `<主机名>.local:8632`），扫描仪 UUID 按绑定设备生成并持久化在 `/etc/ty-mobile-state/scanner.uuid`（默认回退为 `9a7c4e20-7040-4d3b-8f1a-04f901e90001`）。带 `Origin` 头的跨站浏览器请求会被拒绝。
+- 能力声明包含位于输入能力顶层的 `SupportedIntents`（Document、TextAndGraphic、Photo、Preview）、最小扫描区域（约 8.5 mm）与按颜色模式区分的真实分辨率档位（灰度最高 400 dpi，彩色/黑白最高 600 dpi）。`Intent=Preview` 默认 150 dpi 且固定单页，超过 150 dpi 会显式拒绝。状态接口提供 `AdfState`、任务编号、状态原因、已传输与当前可传输张数。
+- JPEG 与 PNG 在采集期间即按页流式处理并渐进交付，客户端可在扫描后续页时立即取走已完成页面，未就绪时返回 503 并要求 1 秒后重试。PDF 须等全部页面处理完成后整份交付，取走后该任务不再提供文档。任务失败或取消后不再交付任何文档，客户端可用 DELETE 取消并清理任务。
 - 不同系统和客户端的协议兼容性需分别验证。未被发现、超时或页面不完整时，先使用网页入口确认设备本身可用。
 
 ### 使用与数据处理

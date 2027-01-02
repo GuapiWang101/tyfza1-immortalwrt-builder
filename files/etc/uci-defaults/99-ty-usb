@@ -8,7 +8,8 @@
 		user_add usbshare '' "$gid" 'USB share' /var/empty /bin/false
 	fi
 	t='transmission.@transmission[0]'
-	if [ "$(uci -q get "$t.config_dir")" = /tmp/transmission ]; then
+	if [ "$(uci -q get "$t.ty_usb_initialized")" != 1 ] && [ "$(uci -q get "$t.config_dir")" = /tmp/transmission ]; then
+		uci set "$t.ty_usb_initialized=1"
 		uci set "$t.enabled=0"
 		uci set "$t.config_dir=/tmp/run/ty-usb/data/.ty-bt"
 		uci set "$t.download_dir=/tmp/run/ty-usb/data/Downloads"

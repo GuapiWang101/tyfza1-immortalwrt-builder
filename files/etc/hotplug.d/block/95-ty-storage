@@ -20,7 +20,7 @@
 	ready() { /usr/libexec/ty-storage ready "$1"; }
 	if [ "$(uci -q get ty_mobile.main.enabled)" = 1 ]; then
 		if ready "$(uci -q get ty_mobile.main.disk)"; then
-			/etc/init.d/ty-mobile start || logger -t ty-mobile '存储状态更新失败'
+			/etc/init.d/ty-mobile reload || logger -t ty-mobile '存储状态更新失败'
 		else
 			/etc/init.d/ty-mobile stop || logger -t ty-mobile '打印盘移除，停止服务失败'
 		fi

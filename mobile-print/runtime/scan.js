@@ -3,17 +3,43 @@ const el = id => document.getElementById(id);
 const fields = ['source','paper','color','dpi','format','pages','brightness','contrast','ocr'];
 const base = '/api/scan';
 const saved = [...fields, 'copies'];
-let device = {}, job = null, page = 1, busy = false, timer, generation = 0, autoCopy = false, thumbsKey = '';
+const TERMINAL = new Set(['ready', 'failed', 'canceled']);
+const defaultColorDpi = {
+  RGB24: [100, 150, 200, 300, 400, 600],
+  Grayscale8: [100, 150, 200, 300, 400],
+  BlackAndWhite1: [100, 150, 200, 300, 400, 600],
+};
+const defaultColorOptions = {
+  RGB24: [],
+  Grayscale8: ['brightness', 'contrast'],
+  BlackAndWhite1: ['brightness'],
+};
+let device = {}, job = null, page = 1, busy = false, canceling = false, cancelUntil = 0;
+let timer, busyTimer, generation = 0, pollSeq = 0, autoCopy = false, thumbsKey = '';
 function tell(id, text, kind = '') {
   el(id).textContent = text;
   el(id).className = kind;
 }
+function allowedDpis(color) {
+  const map = device.color_dpi || defaultColorDpi;
+  return Array.isArray(map[color]) ? map[color] : defaultColorDpi.RGB24;
+}
+function allowedOptions(color) {
+  const map = device.color_options || defaultColorOptions;
+  return Array.isArray(map[color]) ? map[color] : [];
+}
 function options() {
   const data = {};
+  const color = el('color').value;
+  const activeOpts = allowedOptions(color);
   for (const k of fields) {
     const input = el(k);
-    data[k] = input.type === 'checkbox' ? input.checked :
-      ['pages','brightness','contrast','dpi'].includes(k) ? Number(input.value) : input.value;
+    if ((k === 'brightness' || k === 'contrast') && !activeOpts.includes(k)) {
+      data[k] = 0;
+    } else {
+      data[k] = input.type === 'checkbox' ? input.checked :
+        ['pages','brightness','contrast','dpi'].includes(k) ? Number(input.value) : input.value;
+    }
   }
   return data;
 }
@@ -30,8 +56,27 @@ function sync(changed) {
   el('pages').disabled = !feeder;
   if (!feeder) el('pages').value = '1';
   else if (changed === 'source') el('pages').value = '35';
-  const dpi = Number(el('dpi').value), color = el('color').value === 'RGB24';
-  tell('feed-note', (feeder ? '原稿正面朝上，最多 35 张。纸尽自动结束。' : '原稿正面朝下放在玻璃平板上。') +
+  const colorMode = el('color').value;
+  const dpis = allowedDpis(colorMode);
+  const dpiSel = el('dpi');
+  if (dpiSel.options) {
+    for (const opt of dpiSel.options) opt.disabled = !dpis.includes(Number(opt.value));
+    if (!dpis.includes(Number(dpiSel.value)) && dpis.length) {
+      const cur = Number(dpiSel.value);
+      const fallback = [...dpis].reverse().find(v => v <= cur) || dpis[dpis.length - 1];
+      dpiSel.value = String(fallback);
+    }
+  }
+  const activeOpts = allowedOptions(colorMode);
+  const canBright = activeOpts.includes('brightness');
+  const canContrast = activeOpts.includes('contrast');
+  el('brightness').disabled = !canBright;
+  el('contrast').disabled = !canContrast;
+  if (!canBright) el('brightness').value = '0';
+  if (!canContrast) el('contrast').value = '0';
+  const dpi = Number(el('dpi').value), color = colorMode === 'RGB24';
+  const grayHint = colorMode === 'Grayscale8' ? ' 灰度模式最高 400 dpi。' : '';
+  tell('feed-note', (feeder ? '原稿正面朝上，最多 35 张。纸尽自动结束。' : '原稿正面朝下放在玻璃平板上。') + grayHint +
     (dpi === 600 && color ? ' 600 dpi 彩色占用路由器内存与时间较多，单次建议 1–3 页；若内存不足请降至 300 dpi 或灰度。' :
       dpi > 300 ? ' 高分辨率消耗更多内存，建议少量分批。' : ''), 'opt-note');
   el('bright-value').value = el('brightness').value;
@@ -39,16 +84,16 @@ function sync(changed) {
 }
 function active() { return job && ['scanning','processing'].includes(job.state); }
 function update() {
-  const running = !!active(), locked = busy || running;
+  const running = !!active(), locked = busy || running || canceling;
   const ready = job?.state === 'ready', count = copies();
   const startable = !locked && !!device.online && !device.busy && !job;
   el('options').disabled = locked;
   el('copies').disabled = locked;
   el('print').disabled = !startable;
   el('scan-copy').disabled = !startable;
-  el('cancel').hidden = !running;
-  el('cancel').disabled = busy;
-  el('discard').hidden = !job || running;
+  el('cancel').hidden = !running && !canceling;
+  el('cancel').disabled = busy || canceling;
+  el('discard').hidden = !job || running || canceling;
   el('discard').disabled = busy;
   el('output').hidden = !ready;
   el('copy').textContent = count ? '复印 ' + count + ' 份' : '复印';
@@ -95,7 +140,11 @@ function showPage() {
   });
 }
 function clearJob() {
+  pollSeq += 1;
+  clearTimeout(timer);
   job = null;
+  canceling = false;
+  cancelUntil = 0;
   autoCopy = false;
   page = 1;
   thumbsKey = '';
@@ -120,15 +169,21 @@ async function request(url, data) {
   } finally { clearTimeout(stop); }
 }
 async function refresh() {
+  clearTimeout(busyTimer);
+  busyTimer = null;
   const seq = ++generation;
   try {
     const info = await request(base);
     if (seq !== generation) return;
     device = info;
+    if (info.color_dpi || info.color_options) sync();
     tell('device', !info.enabled ? '请先绑定兄弟 DCP-7040 并启用手机打印服务。' :
       !info.online ? '未检测到扫描接口，请检查 DCP-7040 的 USB 连接与电源。' :
       info.busy ? '兄弟 DCP-7040 · 正在处理任务' : '兄弟 DCP-7040 · 扫描接口已识别',
       info.online ? 'success' : 'warn');
+    if (!job && info.online && info.busy) {
+      busyTimer = setTimeout(refresh, 1500);
+    }
   } catch (err) {
     if (seq !== generation) return;
     device = {};
@@ -148,10 +203,43 @@ function schedule() { clearTimeout(timer); timer = setTimeout(poll, 1500); }
 async function poll() {
   const id = job?.id;
   if (!id || busy) return;
+  if (canceling && cancelUntil && Date.now() > cancelUntil) {
+    canceling = false;
+    cancelUntil = 0;
+    clearTimeout(timer);
+    tell('result', '取消等待超时，请稍后刷新设备状态。', 'warn');
+    update();
+    refresh();
+    return;
+  }
+  const seq = ++pollSeq;
   try {
     const next = await request(base + '/' + id);
-    if (job?.id !== id || busy) return;
+    if (seq !== pollSeq || job?.id !== id || busy) return;
+    if (job && TERMINAL.has(job.state) && !TERMINAL.has(next.state)) return;
     job = next;
+    if (canceling) {
+      if (active()) {
+        tell('result', '正在取消扫描，等待设备停止…', 'warn');
+        schedule();
+        update();
+        return;
+      }
+      canceling = false;
+      cancelUntil = 0;
+      if (job.state === 'canceled' || job.state === 'failed') {
+        const msg = job.state === 'canceled' ? '已取消扫描' : job.message;
+        const kind = job.state === 'canceled' ? 'success' : 'error';
+        try { await request(base + '/' + id + '/delete', {}); } catch {}
+        clearJob();
+        tell('feedback', msg, kind);
+        tell('result', '');
+        update();
+        refresh();
+        return;
+      }
+      tell('feedback', '扫描已在取消前完成。', 'warn');
+    }
     const waiting = autoCopy && active();
     tell('result', job.message + (job.state === 'scanning' && job.pages ? ' · 已读 ' + job.pages + ' 页' : '') +
       (waiting ? ' · 完成后将自动复印 ' + copies() + ' 份' : ''),
@@ -169,12 +257,18 @@ async function poll() {
     update();
     if (copyNow) action('copy');
   } catch (err) {
-    if (job?.id !== id || busy) return;
+    if (seq !== pollSeq || job?.id !== id || busy) return;
     if (err.status === 404) {
+      const wasCanceling = canceling;
       const lost = autoCopy;
       clearJob();
-      tell('result','扫描已删除或过期，请重新扫描。','warn');
-      if (lost) tell('feedback', '扫描已失效，已取消自动复印，未发送复印任务。', 'warn');
+      if (wasCanceling) {
+        tell('feedback', '已取消扫描', 'success');
+        tell('result', '');
+      } else {
+        tell('result','扫描已删除或过期，请重新扫描。','warn');
+        if (lost) tell('feedback', '扫描已失效，已取消自动复印，未发送复印任务。', 'warn');
+      }
       refresh();
     } else {
       tell('result','网络暂时中断，正在重新获取进度。','warn');
@@ -197,16 +291,27 @@ async function action(name) {
     body = {copies: count};
   }
   busy = true;
+  pollSeq += 1;
   clearTimeout(timer);
   update();
   try {
     const reply = await request(base + '/' + job.id + '/' + name, body);
-    tell('feedback',reply.message,'success');
     if (name === 'delete') {
-      clearJob();
-      tell('result','');
-      update();
-      await refresh();
+      const stillRunning = reply.deleted === false || reply.message === '正在取消';
+      if (stillRunning) {
+        canceling = true;
+        cancelUntil = Date.now() + 25000;
+        tell('feedback', reply.message, 'warn');
+        tell('result', '正在取消扫描，等待设备停止…', 'warn');
+      } else {
+        tell('feedback', reply.message, 'success');
+        clearJob();
+        tell('result','');
+        update();
+        await refresh();
+      }
+    } else {
+      tell('feedback', reply.message, 'success');
     }
   } catch (err) {
     if (err.status === 404) clearJob();
@@ -214,7 +319,7 @@ async function action(name) {
   } finally {
     busy = false;
     update();
-    if (active()) schedule();
+    if (active() || canceling) schedule();
   }
 }
 async function start(withCopy) {
@@ -225,10 +330,15 @@ async function start(withCopy) {
     return;
   }
   busy = true;
+  pollSeq += 1;
+  clearTimeout(busyTimer);
+  busyTimer = null;
   update();
   try {
     const opts = options();
     job = await request(base,opts);
+    canceling = false;
+    cancelUntil = 0;
     autoCopy = withCopy;
     remember('ty-scan-options',stored());
     remember('ty-scan-job',job.id);

@@ -13,8 +13,8 @@
     <txt-record>duplex=F</txt-record>
     <txt-record>cs=binary,grayscale,color</txt-record>
     <txt-record>pdl=image/jpeg,image/png,application/pdf</txt-record>
-    <txt-record>uuid=9a7c4e20-7040-4d3b-8f1a-04f901e90001</txt-record>
+    <txt-record>uuid=SCANNER_UUID</txt-record>
     <txt-record>note=TYFZA1</txt-record>
-    <txt-record>adminurl=http://%h.local:8632/scan.html</txt-record>
+    <txt-record>adminurl=http://LAN_ADDRESS:8632/scan.html</txt-record>
   </service>
 </service-group>

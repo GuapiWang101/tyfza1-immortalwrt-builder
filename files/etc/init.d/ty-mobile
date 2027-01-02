@@ -6,7 +6,7 @@ USE_PROCD=1
 slot_ok() { case "$1" in 0|1|2|-) return 0;; *) return 1;; esac; }
 
 start_service() {
-	local role e b addr iface
+	local role e b addr iface ek='' bk='' vol=''
 	[ "$(uci -q get ty_mobile.main.enabled)" = 1 ] || return 0
 	. /lib/functions/network.sh
 	network_get_device iface lan && [ "$iface" = br-lan ] || return 0
@@ -16,8 +16,12 @@ start_service() {
 	e=$(uci -q get ty_mobile.main.epson) || e=-
 	b=$(uci -q get ty_mobile.main.brother) || b=-
 	slot_ok "$e" && slot_ok "$b" && [ "$e" != "$b" ] && [ "$e$b" != -- ] || return 0
+	[ "$e" != - ] && ek=$(uci -q get "p910nd.ty$e.identity" 2>/dev/null || true)
+	[ "$b" != - ] && bk=$(uci -q get "p910nd.ty$b.identity" 2>/dev/null || true)
+	vol=$(awk -v d="/tmp/run/ty-usb/$role" '$5==d{print $1 ":" $3; exit}' /proc/self/mountinfo 2>/dev/null || true)
 	procd_open_instance
 	procd_set_param command /usr/sbin/ty-mobile supervise "$role" "$addr" "$e" "$b"
+	procd_set_param env "TY_BIND_EPOCH=${ek}:${bk}" "TY_VOL_ID=${vol}"
 	procd_set_param stderr 1
 	procd_set_param nice 10
 	procd_set_param term_timeout 40

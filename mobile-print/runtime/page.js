@@ -18,6 +18,7 @@ let available = new Set();
 let printerOptions = {}, lastOptModel = '';
 
 const PREFS_KEY = 'ty-print-prefs-v1';
+const RECEIPT_KEY = 'ty-print-receipt-v1';
 function loadPrefs() {
   try {
     const raw = localStorage.getItem(PREFS_KEY);
@@ -33,6 +34,41 @@ function savePrefs() {
   } catch (e) {
     // 隐私模式或存储不可用时静默降级为仅本次会话生效
   }
+}
+function saveReceipt(entry) {
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    if (!entry || !entry.receipt) sessionStorage.removeItem(RECEIPT_KEY);
+    else sessionStorage.setItem(RECEIPT_KEY, JSON.stringify(entry));
+  } catch (e) {
+    // 会话存储不可用时静默降级为仅内存态跟踪
+  }
+}
+function loadReceipt() {
+  if (typeof sessionStorage === 'undefined') return null;
+  try {
+    const raw = sessionStorage.getItem(RECEIPT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    if (typeof parsed.receipt !== 'string' || !parsed.receipt) return null;
+    if (typeof parsed.pollStopAt !== 'number' || !Number.isFinite(parsed.pollStopAt) || parsed.pollStopAt <= Date.now()) {
+      sessionStorage.removeItem(RECEIPT_KEY);
+      return null;
+    }
+    return {
+      receipt: parsed.receipt,
+      job: typeof parsed.job === 'string' ? parsed.job : '',
+      pollStopAt: parsed.pollStopAt,
+    };
+  } catch (e) {
+    return null;
+  }
+}
+function clearReceipt() {
+  receipt = '';
+  cancel.hidden = true;
+  saveReceipt(null);
 }
 let prefs = loadPrefs();
 function modelPrefs(model) {
@@ -273,8 +309,7 @@ function showJobPayload(data) {
   }
   if (data.done) {
     stopPoll();
-    receipt = '';
-    cancel.hidden = true;
+    clearReceipt();
     update();
     if (data.state === 'aborted' || data.printer_state === 'stopped' || data.printer_state === 'offline') {
       queues(true);
@@ -286,8 +321,7 @@ async function pollJob() {
   stopPoll();
   if (!receipt || submitting || canceling) return;
   if (Date.now() > pollStopAt) {
-    receipt = '';
-    cancel.hidden = true;
+    clearReceipt();
     announceJob('状态跟踪已超时（5 分钟），请直接核对打印机。', 'warn');
     update();
     return;
@@ -316,8 +350,7 @@ async function pollJob() {
       } catch {}
       if (myGen !== jobGen || receipt !== myReceipt || canceling || submitting || controller.signal.aborted) return;
       stopPoll();
-      receipt = '';
-      cancel.hidden = true;
+      clearReceipt();
       announceJob(msg, 'warn');
       update();
       return;
@@ -339,8 +372,7 @@ async function pollJob() {
     if (Date.now() < pollStopAt) {
       pollTimer = setTimeout(pollJob, 2500);
     } else {
-      receipt = '';
-      cancel.hidden = true;
+      clearReceipt();
       announceJob('状态跟踪已超时（5 分钟），请直接核对打印机。', 'warn');
       update();
     }
@@ -369,8 +401,7 @@ cancel.onclick = async () => {
     if (myGen !== jobGen || receipt !== myReceipt) return;
     if (r.ok) {
       stopPoll();
-      receipt = '';
-      cancel.hidden = true;
+      clearReceipt();
       announceJob('已取消队列任务，已送入打印机的页面可能继续打印。','success');
     } else {
       let body = null;
@@ -384,8 +415,7 @@ cancel.onclick = async () => {
       const shouldClear = r.status === 403 || r.status === 404 || (r.status === 409 && body && body.done === true);
       if (shouldClear) {
         stopPoll();
-        receipt = '';
-        cancel.hidden = true;
+        clearReceipt();
       }
     }
   } catch {
@@ -619,8 +649,10 @@ document.querySelector('form').onsubmit = async e => {
       if (receipt) {
         announce('result', '已进入队列 ' + label + tail + '，正在跟踪打印状态…', 'success');
         pollStopAt = Date.now() + 300000;
+        saveReceipt({ receipt, job, pollStopAt });
         pollTimer = setTimeout(pollJob, 1500);
       } else {
+        saveReceipt(null);
         announce('result', '已进入队列 ' + label + tail + '，服务未返回跟踪凭据，请直接核对打印机。', 'warn');
       }
     } else {
@@ -653,4 +685,16 @@ document.querySelector('form').onsubmit = async e => {
     update();
   }
 };
+const restoredReceipt = loadReceipt();
+if (restoredReceipt) {
+  receipt = restoredReceipt.receipt;
+  trackedJob = restoredReceipt.job;
+  pollStopAt = restoredReceipt.pollStopAt;
+  separateJob = false;
+  cancel.hidden = false;
+  cancel.textContent = trackedJob ? ('取消任务 ' + trackedJob) : '取消任务';
+  announce('result', '正在恢复打印任务 ' + (trackedJob || '（查询中）') + ' 的状态…');
+  update();
+  pollJob();
+}
 queues();

@@ -90,7 +90,7 @@ scanner_node() {
 	printf '%s %s\n' "$path" "$minor"
 }
 sync_scanner() {
-	local info='' path='' minor dir="$root/dev/bus/usb" old
+	local info='' path='' minor dir="$root/dev/bus/usb" old meta
 	if [ "$b" != - ] && [ -n "$brother_key" ] && same_volume && info=$(scanner_node); then
 		path=${info% *}
 		minor=${info##* }
@@ -104,15 +104,51 @@ sync_scanner() {
 		rm -f "$root/dev/scanner-ready"
 		return $?
 	fi
+	# 每次发布就绪标志前严格核对设备号、属主、属组与 0600 权限，不匹配则重建（P3-02）。
+	if [ -c "$dir/$path" ]; then
+		meta=$(ls -nd "$dir/$path" 2>/dev/null | awk '{gsub(/,/, "", $5); print $1 ":" $3 ":" $4 ":" $5 ":" $6}')
+		if [ "$meta" != "crw-------:7:7:189:$minor" ]; then
+			rm -f "$dir/$path" || { rm -f "$root/dev/scanner-ready"; return 1; }
+		fi
+	elif [ -e "$dir/$path" ] || [ -L "$dir/$path" ]; then
+		rm -f "$dir/$path" || { rm -f "$root/dev/scanner-ready"; return 1; }
+	fi
 	if [ ! -c "$dir/$path" ]; then
-		mkdir -p "$dir/${path%/*}" || return 1
-		chmod 0755 "$root/dev/bus" "$dir" "$dir/${path%/*}" || return 1
-		mknod "$dir/$path" c 189 "$minor" || return 1
-		chown 7:7 "$dir/$path" && chmod 0600 "$dir/$path" || return 1
+		mkdir -p "$dir/${path%/*}" || { rm -f "$root/dev/scanner-ready"; return 1; }
+		chmod 0755 "$root/dev/bus" "$dir" "$dir/${path%/*}" || { rm -f "$root/dev/scanner-ready"; return 1; }
+		if ! mknod "$dir/$path" c 189 "$minor" || ! chown 7:7 "$dir/$path" || ! chmod 0600 "$dir/$path"; then
+			rm -f "$dir/$path" "$root/dev/scanner-ready"
+			return 1
+		fi
 	fi
 	printf '%s\n' "$path" > "$root/dev/scanner-ready.new" &&
 		chmod 0644 "$root/dev/scanner-ready.new" &&
-		mv -f "$root/dev/scanner-ready.new" "$root/dev/scanner-ready"
+		mv -f "$root/dev/scanner-ready.new" "$root/dev/scanner-ready" || {
+			rm -f "$root/dev/scanner-ready.new" "$root/dev/scanner-ready"
+			return 1
+		}
+}
+ensure_scanner_uuid() {
+	local state_dir=/etc/ty-mobile-state file=/etc/ty-mobile-state/scanner.uuid seed sum uid=''
+	mkdir -p -m 0700 "$state_dir" && chown 7:7 "$state_dir" || return 1
+	if [ -f "$file" ] && [ ! -L "$file" ]; then
+		uid=$(tr -d '\r\n' < "$file" 2>/dev/null || true)
+	fi
+	if ! printf '%s\n' "$uid" | grep -Eq '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'; then
+		seed="${brother_key:-$(cat /sys/class/net/br-lan/address 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null || echo tyfza1)}"
+		sum=$(printf 'ty-scanner-v1:%s' "$seed" | sha256sum | awk '{print $1}')
+		uid=$(printf '%s-%s-5%s-8%s-%s' \
+			"$(printf '%s' "$sum" | cut -c1-8)" \
+			"$(printf '%s' "$sum" | cut -c9-12)" \
+			"$(printf '%s' "$sum" | cut -c14-16)" \
+			"$(printf '%s' "$sum" | cut -c18-20)" \
+			"$(printf '%s' "$sum" | cut -c21-32)")
+		printf '%s\n' "$uid" > "${file}.new" &&
+			chown 7:7 "${file}.new" &&
+			chmod 0644 "${file}.new" &&
+			mv -f "${file}.new" "$file" || { rm -f "${file}.new"; return 1; }
+	fi
+	printf '%s\n' "$uid"
 }
 split_probe() {
 	# curl -w '\n%{http_code}' 的输出：最后一行是状态码，其前为纯 JSON 响应体。
@@ -143,7 +179,7 @@ parse_ready_queues() {
 	case "$list" in *" brother "*) printf '%s\n' brother;; esac
 }
 sync_avahi() {
-	local body="$1" code="$2" enabled="$3" ready='' changed=0 q link target want
+	local body="$1" code="$2" enabled="$3" ready='' changed=0 q link target want tmp_svc
 	if [ "$code" = 200 ]; then
 		ready=$(parse_ready_queues "$body")
 	fi
@@ -168,12 +204,26 @@ sync_avahi() {
 		link="/var/run/ty-$q.service"
 		target="/usr/share/ty-mobile/$q.service"
 		if [ "$want" = 1 ]; then
-			if [ ! -L "$link" ] || [ "$(readlink "$link" 2>/dev/null || true)" != "$target" ]; then
+			if [ "$q" = scanner ]; then
+				# 动态渲染真实的 LAN IPv4 adminurl 与持久化唯一 UUID（P2-09, P3-01）。
+				tmp_svc="/var/run/ty-scanner.service.new"
+				if sed -e "s|LAN_ADDRESS|${addr}|g" -e "s|SCANNER_UUID|${scanner_uuid}|g" "$target" > "$tmp_svc" && chmod 0644 "$tmp_svc"; then
+					if [ -L "$link" ] || [ ! -f "$link" ] || ! cmp -s "$tmp_svc" "$link"; then
+						rm -f "$link" && mv -f "$tmp_svc" "$link" || logger -t ty-mobile "发布发现记录失败 $q"
+						changed=1
+					else
+						rm -f "$tmp_svc"
+					fi
+				else
+					rm -f "$tmp_svc"
+					logger -t ty-mobile "生成扫描发现记录失败"
+				fi
+			elif [ ! -L "$link" ] || [ "$(readlink "$link" 2>/dev/null || true)" != "$target" ]; then
 				ln -sf "$target" "$link" || logger -t ty-mobile "发布发现记录失败 $q"
 				changed=1
 			fi
 		else
-			if [ -L "$link" ]; then
+			if [ -e "$link" ] || [ -L "$link" ]; then
 				rm -f "$link" || logger -t ty-mobile "撤销发现记录失败 $q"
 				changed=1
 			fi
@@ -240,6 +290,33 @@ stop_watchdog() {
 		kill -KILL "$1" 2>/dev/null || logger -t ty-mobile '子进程已结束'
 	fi
 }
+sweep_chroot() {
+	# 清理仍停留在本次 chroot 根目录下的任何遗留子进程（如 cupsd / scanimage），防止占用端口、USB 或回环设备（P1-06）。
+	local r pid target found=0
+	[ -n "${root:-}" ] && [ -d "$root" ] || return 0
+	for r in /proc/[0-9]*/root; do
+		[ -L "$r" ] || continue
+		target=$(readlink "$r" 2>/dev/null || true)
+		[ "$target" = "$root" ] || continue
+		pid=${r#/proc/}
+		pid=${pid%/root}
+		kill -TERM "$pid" 2>/dev/null || true
+		found=1
+	done
+	if [ "$found" = 1 ]; then
+		sleep 2
+		for r in /proc/[0-9]*/root; do
+			[ -L "$r" ] || continue
+			target=$(readlink "$r" 2>/dev/null || true)
+			[ "$target" = "$root" ] || continue
+			pid=${r#/proc/}
+			pid=${pid%/root}
+			logger -t ty-mobile "强制结束遗留 chroot 进程 $pid"
+			kill -KILL "$pid" 2>/dev/null || true
+		done
+		sleep 1
+	fi
+}
 cleanup() {
 	trap - EXIT TERM INT
 	set +e
@@ -254,8 +331,8 @@ cleanup() {
 	fi
 	port_mon=''
 	for q in epson brother scanner; do
-		if [ -L "/var/run/ty-$q.service" ]; then
-			rm "/var/run/ty-$q.service" && removed=1 || logger -t ty-mobile '撤销发现记录失败'
+		if [ -e "/var/run/ty-$q.service" ] || [ -L "/var/run/ty-$q.service" ]; then
+			rm -f "/var/run/ty-$q.service" && removed=1 || logger -t ty-mobile '撤销发现记录失败'
 		fi
 	done
 	if [ "$removed" = 1 ]; then
@@ -263,18 +340,20 @@ cleanup() {
 	fi
 	if [ -n "$child" ] && kill -0 "$child" 2>/dev/null; then
 		kill -TERM "$child" || logger -t ty-mobile '进程已退出'
-		stop_watchdog "$child" 9 8>&- &
+		# Python 并行停机总预算 <=6s，宿主看门狗给足 14s 防止提前强杀遗留孤儿进程（P1-06）。
+		stop_watchdog "$child" 14 8>&- &
 		watchdog=$!
 		wait "$child" || logger -t ty-mobile '服务异常终止'
 		kill "$watchdog" 2>/dev/null || logger -t ty-mobile '打印进程退出超时'
 	fi
+	sweep_chroot
 	if mountpoint -q "$root/tmp"; then
 		/usr/bin/umount -l "$root/tmp" || logger -t ty-mobile '卸载失败 tmp'
 	fi
 	if [ -n "$spool" ] && same_volume && managed "$spool"; then
 		clear_jobs || logger -t ty-mobile '临时作业待下次挂载回收'
 	fi
-	for p in scans jobs dev/zero dev/urandom dev/random dev/null dev .; do
+	for p in state scans jobs dev/zero dev/urandom dev/random dev/null dev .; do
 		if mountpoint -q "$root/$p"; then
 			/usr/bin/umount -l "$root/$p" || logger -t ty-mobile "卸载失败 $p"
 		fi
@@ -319,8 +398,34 @@ write_ports() {
 	' /proc/net/tcp > "$tmp" || { rm -f "$tmp"; return 0; }
 	chmod 0644 "$tmp" && mv -f "$tmp" "$out" || rm -f "$tmp"
 }
+start_port_mon() {
+	(
+		set +e
+		trap 'exit 0' TERM INT
+		vol_fail=0
+		while kill -0 "$child" 2>/dev/null; do
+			sync_scanner || logger -t ty-mobile '扫描接口更新失败'
+			if same_volume 2>/dev/null; then
+				vol_fail=0
+				write_ports "$spool/jobs/ports.json" "$e" "$b" || true
+			else
+				vol_fail=$((vol_fail + 1))
+				if [ "$vol_fail" -ge 2 ]; then
+					logger -t ty-mobile '打印盘卷身份已变更或离线，主动结束旧实例'
+					kill -TERM "$child" 2>/dev/null || true
+					break
+				fi
+			fi
+			mp=$(curl --noproxy '*' -sS --max-time 4 -w '\n%{http_code}' "http://$addr:8632/api/health" 2>/dev/null) || mp=''
+			split_probe "$mp"
+			sync_avahi "$probe_body" "$probe_code" "$enabled_q" || true
+			sleep 2
+		done
+	) 8>&- &
+	port_mon=$!
+}
 run() {
-	local role="$1" addr="$2" e="$3" b="$4" i dev digest code probe enabled_q='' probe_body='' probe_code=''
+	local role="$1" addr="$2" e="$3" b="$4" i dev digest code probe enabled_q='' probe_body='' probe_code='' scanner_uuid='' host_name='' mon_sleep=''
 	settings "$role" "$e" "$b"
 	# 任务目录和设备身份同寿命。即使同型号换绑，也不向新设备恢复旧队列。
 	epson_key=$(binding_key "$e") || epson_key=''
@@ -339,6 +444,8 @@ run() {
 	bound_role=$role
 	volume=$(volume_id)
 	[ -n "$volume" ] || return 1
+	scanner_uuid=$(ensure_scanner_uuid) || scanner_uuid='9a7c4e20-7040-4d3b-8f1a-04f901e90001'
+	host_name=$(cat /proc/sys/kernel/hostname 2>/dev/null || echo tyfza1)
 	root=$(mktemp -d /tmp/run/ty-root.XXXXXX)
 	child='' port_mon='' loopdev='' spool=''
 	trap cleanup EXIT
@@ -364,6 +471,9 @@ run() {
 	write_ports "$spool/jobs/ports.json" "$e" "$b"
 	/usr/bin/mount -o bind "$spool/jobs" "$root/jobs"
 	/usr/bin/mount -o bind "$spool/jobs/tmp" "$root/tmp"
+	if [ -d /etc/ty-mobile-state ] && [ ! -L /etc/ty-mobile-state ] && [ -d "$root/state" ]; then
+		/usr/bin/mount -o bind /etc/ty-mobile-state "$root/state" || logger -t ty-mobile '持久化状态目录挂载失败'
+	fi
 	if [ "$b" != - ]; then
 		sync_scanner || logger -t ty-mobile '扫描接口准备失败，打印服务继续运行'
 		if [ ! -e "$disk/Scans" ] && [ ! -L "$disk/Scans" ]; then
@@ -378,7 +488,8 @@ run() {
 	if [ "$e" != - ]; then set -- "$@" "epson=$e"; enabled_q="$enabled_q epson"; fi
 	if [ "$b" != - ]; then set -- "$@" "brother=$b"; enabled_q="$enabled_q brother"; fi
 	enabled_q=${enabled_q# }
-	chroot "$root" /usr/bin/python3 -IB /opt/print/main.py "$addr" "$@" 8>&- &
+	TY_SCANNER_UUID="$scanner_uuid" TY_HOSTNAME="$host_name" \
+		chroot "$root" /usr/bin/python3 -IB /opt/print/main.py "$addr" "$@" 8>&- &
 	child=$!
 	i=0
 	while :; do
@@ -397,26 +508,27 @@ run() {
 		sleep 1
 	done
 	sync_avahi "$probe_body" "$code" "$enabled_q"
-	(
-		set +e
-		trap 'exit 0' TERM INT
-		while kill -0 "$child" 2>/dev/null; do
-			sync_scanner || logger -t ty-mobile '扫描接口更新失败'
-			if same_volume 2>/dev/null; then
-				write_ports "$spool/jobs/ports.json" "$e" "$b" || true
-			fi
-			mp=$(curl --noproxy '*' -sS --max-time 4 -w '\n%{http_code}' "http://$addr:8632/api/health" 2>/dev/null) || mp=''
-			split_probe "$mp"
-			sync_avahi "$probe_body" "$probe_code" "$enabled_q" || true
-			sleep 2
-		done
-	) 8>&- &
-	port_mon=$!
+	start_port_mon
 	if [ "$code" = 200 ]; then
 		logger -t ty-mobile '手机打印服务已就绪'
 	else
 		logger -t ty-mobile '手机打印诊断服务已启动（部分或全部队列当前异常）'
 	fi
+	# 持续监督主进程与状态监控进程，监控异常退出时自动拉起，卷身份丢失则由监控终止旧实例（P1-07）。
+	while kill -0 "$child" 2>/dev/null; do
+		if [ -z "$port_mon" ] || ! kill -0 "$port_mon" 2>/dev/null; then
+			if ! same_volume 2>/dev/null; then
+				logger -t ty-mobile '检测到打印盘卷已离线，结束旧实例'
+				kill -TERM "$child" 2>/dev/null || true
+				break
+			fi
+			logger -t ty-mobile '状态监控子进程异常退出，重新启动'
+			start_port_mon
+		fi
+		sleep 2 &
+		mon_sleep=$!
+		wait "$mon_sleep" 2>/dev/null || true
+	done
 	wait "$child" || logger -t ty-mobile '手机打印进程异常退出'
 	child=''
 	return 75

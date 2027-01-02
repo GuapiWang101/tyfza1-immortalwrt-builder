@@ -222,9 +222,10 @@ class ScannerProtocolTest(unittest.TestCase):
     def test_identity_is_consistent(self):
         service = (ROOT / 'files/usr/share/ty-mobile/scanner.service').read_text()
         self.assertEqual(scan.SCANNER_UUID, '9a7c4e20-7040-4d3b-8f1a-04f901e90001')
-        self.assertIn(f'<txt-record>uuid={scan.SCANNER_UUID}</txt-record>', service)
+        self.assertIn('<txt-record>uuid=SCANNER_UUID</txt-record>', service)
         self.assertIn('<txt-record>note=TYFZA1</txt-record>', service)
-        self.assertIn('<txt-record>adminurl=http://%h.local:8632/scan.html</txt-record>', service)
+        self.assertIn('<txt-record>adminurl=http://LAN_ADDRESS:8632/scan.html</txt-record>', service)
+        self.assertNotIn('%h.local', service)
         root = ET.fromstring(scan.capabilities())
         self.assertEqual([x.text for x in root.iter() if local(x.tag) == 'UUID'], [scan.SCANNER_UUID])
         self.assertIn('<scan:UUID>' + scan.SCANNER_UUID + '</scan:UUID>', scan.capabilities().decode())
@@ -242,16 +243,20 @@ class ScannerProtocolTest(unittest.TestCase):
                 scan.validate(dict(format=bad))
 
     def test_preview_intent(self):
-        def parse(intent, dpi=None):
+        def parse(intent, dpi=None, source='Platen'):
             res = '' if dpi is None else f'<XResolution>{dpi}</XResolution><YResolution>{dpi}</YResolution>'
-            return scan.parse_escl(f'<ScanSettings><Intent>{intent}</Intent>{res}</ScanSettings>'.encode())['dpi']
-        self.assertEqual(parse('Preview'), 150)
-        self.assertEqual(parse('Preview', 300), 150)
-        self.assertEqual(parse('Preview', 600), 150)
-        self.assertEqual(parse('Preview', 100), 100)
-        self.assertEqual(parse('Document'), 300)
-        self.assertEqual(parse('Photo', 600), 600)
-        self.assertEqual(parse('TextAndGraphic', 200), 200)
+            return scan.parse_escl(
+                f'<ScanSettings><InputSource>{source}</InputSource><Intent>{intent}</Intent>{res}</ScanSettings>'.encode()
+            )
+        self.assertEqual(parse('Preview')['dpi'], 150)
+        self.assertEqual(parse('Preview', 100)['dpi'], 100)
+        self.assertEqual(parse('Preview', 150, 'Feeder')['pages'], 1)
+        for too_high in (200, 300, 600):
+            with self.subTest(too_high=too_high), self.assertRaises(ValueError):
+                parse('Preview', too_high)
+        self.assertEqual(parse('Document')['dpi'], 300)
+        self.assertEqual(parse('Photo', 600)['dpi'], 600)
+        self.assertEqual(parse('TextAndGraphic', 200)['dpi'], 200)
         for bad in ('Bogus', 'preview', 'Object'):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 parse(bad)
@@ -277,11 +282,14 @@ class ScannerProtocolTest(unittest.TestCase):
             code, body, response = call('GET', url + '/NextDocument')
             self.assertEqual((code, response.getheader('Retry-After')), (503, '1'))
             info = job_info(call('GET', '/eSCL/ScannerStatus')[1])
-            self.assertEqual((info['ImagesCompleted'], info['ImagesToTransfer']), ('0', '1'))
+            # P2-05: PDF 未就绪时 ImagesToTransfer 必须为 0，不能虚报可取
+            self.assertEqual((info['ImagesCompleted'], info['ImagesToTransfer']), ('0', '0'))
             self.assertEqual(info['JobStateReason'], 'JobScanning')
             self.assertEqual(info['JobUuid'], job.key)
             gate.set()
             self.assertTrue(job.done.wait(2))
+            info = job_info(call('GET', '/eSCL/ScannerStatus')[1])
+            self.assertEqual((info['ImagesCompleted'], info['ImagesToTransfer']), ('0', '1'))
             code, body, response = call('GET', url + '/NextDocument')
             self.assertEqual((code, body, response.getheader('Content-Type')), (200, b'%PDF-atomic', 'application/pdf'))
             self.assertEqual(call('GET', url + '/NextDocument')[0], 404)
@@ -316,7 +324,8 @@ class ScannerProtocolTest(unittest.TestCase):
                     job.wait_timeout = 0.05
                     self.assertTrue(first.wait(2))
                     info = job_info(call('GET', '/eSCL/ScannerStatus')[1])
-                    self.assertEqual((info['ImagesCompleted'], info['ImagesToTransfer']), ('0', '2'))
+                    # P2-05: 仅第 1 页就绪时 ImagesToTransfer=1，不提前暴露未就绪的第 2 页
+                    self.assertEqual((info['ImagesCompleted'], info['ImagesToTransfer']), ('0', '1'))
                     self.assertEqual(info['JobStateReason'], 'JobScanning')
                     code, body, _ = call('GET', url + '/NextDocument')
                     self.assertEqual((code, body), (200, b'page-one'))
@@ -324,7 +333,7 @@ class ScannerProtocolTest(unittest.TestCase):
                     code, _, response = call('GET', url + '/NextDocument')
                     self.assertEqual((code, response.getheader('Retry-After')), (503, '1'))
                     info = job_info(call('GET', '/eSCL/ScannerStatus')[1])
-                    self.assertEqual((info['ImagesCompleted'], info['ImagesToTransfer']), ('1', '1'))
+                    self.assertEqual((info['ImagesCompleted'], info['ImagesToTransfer']), ('1', '0'))
                     gate.set()
                     self.assertTrue(job.done.wait(2))
                     code, body, response = call('GET', url + '/NextDocument')
